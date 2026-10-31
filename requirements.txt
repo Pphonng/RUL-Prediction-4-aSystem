@@ -1,0 +1,13 @@
+pandas
+matplotlib
+ipykernel
+seaborn
+scikit-learn
+scipy
+jinja2
+plotly
+joblib
+xgboost
+lightgbm
+torch
+torchvision
