@@ -1,179 +1,212 @@
-"""
-Data Ingestion and Schema Management Module for NASA C-MAPSS Turbofan Engine Dataset.
-
-This module provides robust utilities for loading and structuring multivariate time-series
-sensor data and remaining useful life (RUL) ground-truth labels across all C-MAPSS subsets (FD001 - FD004).
-"""
-
 from pathlib import Path
-from typing import List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 
-# Standard 26-column schema defined by NASA C-MAPSS dataset
-INDEX_COLUMNS: List[str] = ['unit_number', 'time_cycles']
-SETTING_COLUMNS: List[str] = ['op_setting_1', 'op_setting_2', 'op_setting_3']
-SENSOR_COLUMNS: List[str] = [f's_{i}' for i in range(1, 22)]
-COLUMN_NAMES: List[str] = INDEX_COLUMNS + SETTING_COLUMNS + SENSOR_COLUMNS
+from src.config import (
+    COLUMN_NAMES,
+    INDEX_COLUMNS,
+    RAW_DATA_DIR,
+    SENSOR_COLUMNS,
+    SETTING_COLUMNS,
+    VALID_SUBSETS,
+)
 
-VALID_SUBSETS: Tuple[str, ...] = ('FD001', 'FD002', 'FD003', 'FD004')
+# Hàm xác định thư mục 
+def _resolve_raw_dir(raw_dir: Optional[Union[str, Path]] = None) -> Path:
+    """Xác định đường dẫn thư mục dữ liệu gốc một cách linh hoạt theo ngữ cảnh thực thi."""
+    if raw_dir is not None:
+        p = Path(raw_dir)
+        if p.exists() and p.is_dir():
+            return p.resolve() #.resolve(): chuẩn hóa thành đường dẫn tuyệt đối
 
-
-def get_column_names() -> List[str]:
-    """
-    Return a copy of the standardized 26-column schema list for C-MAPSS.
-
-    Returns:
-        List[str]: List of 26 column names.
-    """
-    return COLUMN_NAMES.copy()
-
-
-def _resolve_raw_dir(raw_dir: Union[str, Path]) -> Path:
-    """
-    Resolve raw data directory path flexibly across different execution contexts
-    (e.g., project root, notebooks directory, or absolute paths).
-
-    Args:
-        raw_dir: Given path to raw data folder.
-
-    Returns:
-        Path: Resolved existing directory path.
-
-    Raises:
-        FileNotFoundError: If the directory cannot be found.
-    """
-    p = Path(raw_dir)
-    if p.exists() and p.is_dir():
-        return p.resolve()
-
-    # Try relative to this file's root directory (project root / raw_dir)
-    module_root = Path(__file__).resolve().parent.parent
-    candidate_root = module_root / raw_dir
-    if candidate_root.exists() and candidate_root.is_dir():
-        return candidate_root.resolve()
-
-    # Try relative to current working directory
-    cwd_candidate = Path.cwd() / raw_dir
-    if cwd_candidate.exists() and cwd_candidate.is_dir():
-        return cwd_candidate.resolve()
-
-    # Try parent of current working directory (e.g. inside notebooks/)
-    cwd_parent_candidate = Path.cwd().parent / raw_dir
-    if cwd_parent_candidate.exists() and cwd_parent_candidate.is_dir():
-        return cwd_parent_candidate.resolve()
+    if RAW_DATA_DIR.exists() and RAW_DATA_DIR.is_dir():
+        return RAW_DATA_DIR.resolve()
 
     raise FileNotFoundError(
-        f"Raw data directory could not be located at '{raw_dir}'. "
-        f"Checked: {[str(p), str(candidate_root), str(cwd_candidate), str(cwd_parent_candidate)]}"
+        f"Không thể tìm thấy thư mục dữ liệu gốc. Kiểm tra tại: {raw_dir} và {RAW_DATA_DIR}"
     )
 
-
-def load_cmapss_data(
-    subset: str = 'FD001',
-    raw_dir: Union[str, Path] = 'data/raw'
+# Hàm load dữ liệu 1 từng subset của dataset
+def load_subset_raw(
+    subset: str,
+    raw_dir: Optional[Union[str, Path]] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
-    Load raw C-MAPSS training, testing, and ground-truth RUL files for a specified subset.
+    Nạp một subset của C-MAPSS từ đĩa
 
-    Args:
-        subset: C-MAPSS subset identifier ('FD001', 'FD002', 'FD003', or 'FD004').
-        raw_dir: Path to directory containing raw text files.
+    Tham số:
+        subset: Một trong số ('FD001', 'FD002', 'FD003', 'FD004').
+        raw_dir: Thư mục chứa dữ liệu gốc
 
-    Returns:
-        Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-            - train_df: Run-to-failure operational time series with 26 standard columns.
-            - test_df: Censored operational time series with 26 standard columns.
-            - test_rul_df: Ground-truth RUL values for test engines with columns
-              ['unit_number', 'RUL_ground_truth'].
-
-    Raises:
-        ValueError: If subset is not in VALID_SUBSETS.
-        FileNotFoundError: If any required raw text file is missing.
+    Trả về: tuple 3 data frames
+        Tuple of (train_df, test_df, test_rul_df).
     """
     subset_upper = subset.upper()
-    if subset_upper not in VALID_SUBSETS:
-        raise ValueError(
-            f"Invalid subset '{subset}'. Supported subsets are: {VALID_SUBSETS}"
-        )
+    if subset_upper not in ("FD001", "FD002", "FD003", "FD004"):
+        raise ValueError(f"Subset '{subset}' không hợp lệ. Phải là một trong số các subset FD001 - FD004.")
 
-    resolved_raw = _resolve_raw_dir(raw_dir)
-    train_path = resolved_raw / f'train_{subset_upper}.txt'
-    test_path = resolved_raw / f'test_{subset_upper}.txt'
-    rul_path = resolved_raw / f'RUL_{subset_upper}.txt'
+    data_path = _resolve_raw_dir(raw_dir)
+    train_file = data_path / f"train_{subset_upper}.txt"
+    test_file = data_path / f"test_{subset_upper}.txt"
+    rul_file = data_path / f"RUL_{subset_upper}.txt"
 
-    for file_path in (train_path, test_path, rul_path):
-        if not file_path.is_file():
-            raise FileNotFoundError(f"Required C-MAPSS raw file not found: {file_path}")
+    for fpath in (train_file, test_file, rul_file):
+        if not fpath.exists():
+            raise FileNotFoundError(f"Không tìm thấy file C-MAPSS: {fpath}")
 
-    # Read train and test text files separated by whitespace
-    train_df = pd.read_csv(train_path, sep=r'\s+', header=None, names=COLUMN_NAMES)
-    test_df = pd.read_csv(test_path, sep=r'\s+', header=None, names=COLUMN_NAMES)
+    # Đọc file văn bản phân tách bằng khoảng trắng
+    train_df = pd.read_csv(train_file, sep=r"\s+", header=None, names=COLUMN_NAMES)
+    test_df = pd.read_csv(test_file, sep=r"\s+", header=None, names=COLUMN_NAMES)
+    test_rul_df = pd.read_csv(rul_file, sep=r"\s+", header=None, names=["RUL"])
 
-    # Read ground truth RUL for test units
-    test_rul_df = pd.read_csv(
-        rul_path, sep=r'\s+', header=None, names=['RUL_ground_truth']
-    )
-    test_rul_df.insert(0, 'unit_number', np.arange(1, len(test_rul_df) + 1))
+    # Ensure correct integer index types
+    train_df["unit_number"] = train_df["unit_number"].astype(int)
+    train_df["time_cycles"] = train_df["time_cycles"].astype(int)
+    test_df["unit_number"] = test_df["unit_number"].astype(int)
+    test_df["time_cycles"] = test_df["time_cycles"].astype(int)
+
+    # Attach unit_number explicitly to test_rul_df for easy merging
+    test_rul_df["unit_number"] = np.arange(1, len(test_rul_df) + 1)
+    test_rul_df["RUL"] = test_rul_df["RUL"].astype(float)
 
     return train_df, test_df, test_rul_df
 
+# Hàm nạp tất cả subsets
+def load_all_subsets(
+    raw_dir: Optional[Union[str, Path]] = None,
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    # """
+    # Ingest and concatenate all 4 C-MAPSS subsets into a single unified dataset,
+    # re-indexing engine units globally to avoid ID collisions.
 
+    # Engine unit offsets:
+    #   - FD001: units 1..100 (offset = 0)
+    #   - FD002: units 101..360 (offset = 100)
+    #   - FD003: units 361..460 (offset = 360)
+    #   - FD004: units 461..709 (offset = 460)
+
+    # Returns:
+    #     Tuple of (train_all, test_all, test_rul_all).
+    # """
+    """
+    Nạp tất cả các subset lại thành một dataset để huấn luyện "Universal Model"
+
+    Tất cả các engine sẽ được cộng dồn - không trộn lẫn giữa các subset.
+
+    Trả về:
+        Tuple of (train_all, test_all, test_rul_all).
+    """
+    train_list = []
+    test_list = []
+    rul_list = []
+
+    unit_train_offset = 0
+    unit_test_offset = 0
+
+    for sub in ("FD001", "FD002", "FD003", "FD004"):
+        tr_df, te_df, rul_df = load_subset_raw(sub, raw_dir=raw_dir)
+
+        # Track originating subset
+        tr_df["subset"] = sub
+        te_df["subset"] = sub
+        rul_df["subset"] = sub
+
+        # Shift unit_number to guarantee global uniqueness
+        tr_df["orig_unit_number"] = tr_df["unit_number"]
+        tr_df["unit_number"] += unit_train_offset
+        unit_train_offset += tr_df["orig_unit_number"].nunique()
+
+        te_df["orig_unit_number"] = te_df["unit_number"]
+        te_df["unit_number"] += unit_test_offset
+
+        rul_df["orig_unit_number"] = rul_df["unit_number"]
+        rul_df["unit_number"] += unit_test_offset
+        unit_test_offset += rul_df["orig_unit_number"].nunique()
+
+        train_list.append(tr_df)
+        test_list.append(te_df)
+        rul_list.append(rul_df)
+
+    train_all = pd.concat(train_list, ignore_index=True)
+    test_all = pd.concat(test_list, ignore_index=True)
+    test_rul_all = pd.concat(rul_list, ignore_index=True)
+
+    return train_all, test_all, test_rul_all
+
+# Hàm nạp theo options
+def load_cmapss_data(
+    subset: str = "FD001",
+    raw_dir: Optional[Union[str, Path]] = None,
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """
+    Cú pháp: load_cmapss_data(<Tên subset>, <Đường dẫn đến nơi chứa dữ liệu>)
+
+    Returns:
+        Tuple of (train_df, test_df, test_rul_df).
+    """
+    subset_upper = subset.upper()
+    if subset_upper not in VALID_SUBSETS:
+        raise ValueError(f"Invalid subset '{subset}'. Must be one of {VALID_SUBSETS}")
+
+    if subset_upper == "ALL":
+        return load_all_subsets(raw_dir=raw_dir)
+    else:
+        return load_subset_raw(subset_upper, raw_dir=raw_dir)
+
+# Hàm in thống kê dữ liệu
 def summarize_dataset(
     train_df: pd.DataFrame,
     test_df: pd.DataFrame,
-    test_rul_df: pd.DataFrame
+    test_rul_df: pd.DataFrame,
 ) -> pd.DataFrame:
     """
-    Generate an executive summary table comparing train and test subsets.
-
-    Args:
-        train_df: Training DataFrame.
-        test_df: Test DataFrame.
-        test_rul_df: Ground truth RUL DataFrame for test.
-
-    Returns:
-        pd.DataFrame: Summary table comparing indicators.
+    Tạo bảng đối sánh giữ tập Train và Test
     """
-    train_lifespans = train_df.groupby('unit_number')['time_cycles'].max()
-    test_lengths = test_df.groupby('unit_number')['time_cycles'].max()
+    train_units = train_df["unit_number"].nunique()
+    test_units = test_df["unit_number"].nunique()
 
-    summary = pd.DataFrame({
-        'Indicator': [
-            'Number of Engines (Units)',
-            'Total Record Count (Rows)',
-            'Minimum Sequence Length',
-            'Median Sequence Length',
-            'Maximum Sequence Length',
-            'Number of Columns'
+    train_engine_lens = train_df.groupby("unit_number")["time_cycles"].max()
+    test_engine_lens = test_df.groupby("unit_number")["time_cycles"].max()
+
+    summary = {
+        "Metric": [
+            "Total Observations (Rows)",
+            "Engine Units Count",
+            "Min Trajectory Length (Cycles)",
+            "Mean Trajectory Length (Cycles)",
+            "Max Trajectory Length (Cycles)",
+            "Total Sensor Channels",
         ],
-        'Train (Run-to-failure)': [
-            train_df['unit_number'].nunique(),
+        "Train Set": [
             len(train_df),
-            int(train_lifespans.min()),
-            int(train_lifespans.median()),
-            int(train_lifespans.max()),
-            train_df.shape[1]
+            train_units,
+            int(train_engine_lens.min()),
+            round(train_engine_lens.mean(), 2),
+            int(train_engine_lens.max()),
+            len([c for c in train_df.columns if c.startswith("s_")]),
         ],
-        'Test (Censored Trajectory)': [
-            test_df['unit_number'].nunique(),
+        "Test Set (Censored)": [
             len(test_df),
-            int(test_lengths.min()),
-            int(test_lengths.median()),
-            int(test_lengths.max()),
-            test_df.shape[1]
-        ]
-    }).set_index('Indicator')
+            test_units,
+            int(test_engine_lens.min()),
+            round(test_engine_lens.mean(), 2),
+            int(test_engine_lens.max()),
+            len([c for c in test_df.columns if c.startswith("s_")]),
+        ],
+    }
+    return pd.DataFrame(summary)
 
-    return summary
 
+if __name__ == "__main__":
 
-if __name__ == '__main__':
-    print("Executing self-test for src.data_loader...")
-    train, test, rul = load_cmapss_data(subset='FD001', raw_dir='data/raw')
-    print(f"Train Shape: {train.shape}")
-    print(f"Test Shape:  {test.shape}")
-    print(f"RUL Shape:   {rul.shape}")
-    print("\nSummary Table:")
-    print(summarize_dataset(train, test, rul))
-    print("\nSelf-test src.data_loader completed successfully.")
+    import argparse #Thư viện tạo các tùy chọn CLI dạng "--tên tham số"
+    parser = argparse.ArgumentParser(description="Test NASA C-MAPSS Data Ingestion Module")
+    parser.add_argument("--subset", type=str, default="FD001", choices=list(VALID_SUBSETS))
+    args = parser.parse_args()
+
+    print(f"--> Loading C-MAPSS subset: {args.subset}...")
+    tr, te, rul = load_cmapss_data(subset=args.subset)
+    print(f"Loaded successfully!")
+    print(summarize_dataset(tr, te, rul).to_string(index=False))
+

@@ -1,14 +1,17 @@
 """
-Standardized Evaluation Module for Remaining Useful Life (RUL) Prediction.
-NASA C-MAPSS FD001 Turbofan Degradation Benchmark.
-
 This module provides:
-  1. Standard regression metrics: RMSE, MAE, R2, MAPE (with numerical stability guards).
+  1. Standard regression metrics: RMSE, MAE, R2, MAPE (with stability guards).
   2. NASA PHM 2008 Asymmetric Scoring Function penalizing late predictions exponentially.
   3. Diagnostic analysis: Early vs Late error distribution, max over/under estimation.
   4. Publication-grade visualization (True vs Predicted RUL, error distribution, parity plots).
-  5. Leaderboard logging and JSON reporting utilities.
+  5. Leaderboard logging across subsets (FD001 - FD004, ALL).
 """
+
+import os
+import tempfile
+
+# Ensure Matplotlib config directory is writable to suppress warnings in sandbox
+os.environ.setdefault("MPLCONFIGDIR", tempfile.gettempdir())
 
 from datetime import datetime
 import json
@@ -18,28 +21,29 @@ from typing import Any, Dict, Optional, Tuple, Union
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import seaborn as sns
 
+try:
+    import seaborn as sns
+    _HAS_SEABORN = True
+except ImportError:
+    _HAS_SEABORN = False
 
+from src.config import FIGURES_DIR, LEADERBOARD_DIR, LEADERBOARD_PATH
+
+# Đã duyệt
 def compute_regression_metrics(
     y_true: Union[np.ndarray, pd.Series, list],
-    y_pred: Union[np.ndarray, pd.Series, list]
+    y_pred: Union[np.ndarray, pd.Series, list],
 ) -> Dict[str, float]:
     """
     Compute standard regression performance metrics between ground truth and predicted RUL.
-
-    Includes safety handling for zero ground truth values to avoid division-by-zero in MAPE.
-
-    Parameters:
-        y_true: Array-like ground truth RUL values.
-        y_pred: Array-like predicted RUL values.
+    
+    Args:
+        y_true: Ground truth RUL values.
+        y_pred: Predicted RUL values.
 
     Returns:
-        Dict[str, float] containing:
-            - 'rmse': Root Mean Squared Error (cycles)
-            - 'mae':  Mean Absolute Error (cycles)
-            - 'r2':   Coefficient of Determination R^2
-            - 'mape': Mean Absolute Percentage Error (%)
+        Dict{RMSE, MAE, R2, and MAPE}
     """
     y_true_arr = np.asarray(y_true, dtype=np.float64).ravel()
     y_pred_arr = np.asarray(y_pred, dtype=np.float64).ravel()
@@ -78,42 +82,19 @@ def compute_regression_metrics(
         "mape": round(mape, 4),
     }
 
-
+# Đã duyệt
 def compute_nasa_score(
     y_true: Union[np.ndarray, pd.Series, list],
-    y_pred: Union[np.ndarray, pd.Series, list]
+    y_pred: Union[np.ndarray, pd.Series, list],
 ) -> Tuple[float, Dict[str, Union[float, int]]]:
     r"""
     Calculate the NASA PHM 2008 Asymmetric Scoring Function for RUL prediction.
 
-    In aerospace predictive maintenance, predicting failure late (d_i > 0, overestimating
-    remaining life) is catastrophic because unexpected in-flight failure can occur.
-    Predicting failure early (d_i < 0, underestimating RUL) only incurs minor economic
-    cost of premature maintenance. Hence, late predictions are penalized exponentially harder.
-
     Error definition:
         d_i = \hat{y}_i - y_i = RUL_pred - RUL_true
-        s_i = exp(-d_i / 13) - 1   if d_i < 0  (Early prediction)
-        s_i = exp( d_i / 10) - 1   if d_i >= 0 (Late prediction, severe penalty)
+        s_i = exp(-d_i / 13) - 1   if d_i < 0  (Early prediction - safe)
+        s_i = exp( d_i / 10) - 1   if d_i >= 0 (Late prediction - severe penalty)
         Total Score S = sum(s_i)
-
-    Parameters:
-        y_true: Ground truth RUL values (1D array).
-        y_pred: Predicted RUL values (1D array).
-
-    Returns:
-        total_score (float): Cumulative NASA PHM score S.
-        details (Dict): Breakdown of error metrics:
-            - 'early_penalty_sum': Cumulative penalty for early predictions
-            - 'late_penalty_sum':  Cumulative penalty for late predictions
-            - 'early_count':       Number of test engines predicted early (safe)
-            - 'late_count':        Number of test engines predicted late (dangerous)
-            - 'early_ratio_pct':   Percentage of early predictions (%)
-            - 'late_ratio_pct':    Percentage of late predictions (%)
-            - 'max_early_error':   Maximum early error magnitude (cycles, positive float)
-            - 'max_late_error':    Maximum late error magnitude (cycles, positive float)
-            - 'mean_error':        Mean signed error (cycles)
-            - 'std_error':         Standard deviation of signed error (cycles)
     """
     y_true_arr = np.asarray(y_true, dtype=np.float64).ravel()
     y_pred_arr = np.asarray(y_pred, dtype=np.float64).ravel()
@@ -124,10 +105,8 @@ def compute_nasa_score(
             f"y_pred has {len(y_pred_arr)} samples."
         )
 
-    # Error: positive indicates late prediction (overestimation)
     d = y_pred_arr - y_true_arr
 
-    # Compute individual scores
     scores = np.empty_like(d)
     early_mask = d < 0
     late_mask = ~early_mask
@@ -167,58 +146,42 @@ def plot_predictions(
     y_true: Union[np.ndarray, pd.Series, list],
     y_pred: Union[np.ndarray, pd.Series, list],
     model_name: str = "Model",
+    dataset: str = "FD001",
     save_path: Optional[Union[str, Path]] = None,
-    dpi: int = 150
+    dpi: int = 150,
 ) -> plt.Figure:
     """
-    Generate a 3-panel publication-grade evaluation figure.
-    - Panel 1: True RUL vs Predicted RUL across test engines (sorted by ground truth).
-    - Panel 2: Signed Error distribution with asymmetric safe vs dangerous zones.
-    - Panel 3: Parity plot (True vs Predicted) with ideal line and +/- 10-cycle bounds.
-
-    Parameters:
-        y_true: Ground truth RUL values.
-        y_pred: Predicted RUL values.
-        model_name: Identifier for plot title and legends.
-        save_path: Optional destination file path (e.g. 'experiments/figures/xgboost.png').
-        dpi: Image resolution.
-
-    Returns:
-        plt.Figure: The generated matplotlib figure object.
+    Generate a 3-panel publication-grade evaluation dashboard.
     """
     y_t = np.asarray(y_true, dtype=np.float64).ravel()
     y_p = np.asarray(y_pred, dtype=np.float64).ravel()
     diff = y_p - y_t
     n_engines = len(y_t)
 
-    # Sort engines by ground truth RUL for readable degradation curve comparison
     sort_idx = np.argsort(y_t)
     y_t_sorted = y_t[sort_idx]
     y_p_sorted = y_p[sort_idx]
 
-    # Metrics for figure annotations
     metrics = compute_regression_metrics(y_t, y_p)
     nasa_score, nasa_details = compute_nasa_score(y_t, y_p)
 
     plt.style.use("seaborn-v0_8-whitegrid" if "seaborn-v0_8-whitegrid" in plt.style.available else "default")
-    fig, axes = plt.subplots(1, 3, figsize=(18, 5.2), constrained_layout=True)
+    fig, axes = plt.subplots(1, 3, figsize=(18, 6.5))
     fig.suptitle(
-        f"RUL Prediction Diagnostic Dashboard — {model_name} (NASA C-MAPSS FD001)\n"
+        f"RUL Prediction Diagnostic Dashboard — {model_name} (NASA C-MAPSS {dataset})\n"
         f"Test RMSE: {metrics['rmse']:.2f} cycles | MAE: {metrics['mae']:.2f} | "
         f"R²: {metrics['r2']:.3f} | NASA Score: {nasa_score:.1f}",
         fontsize=13,
         fontweight="bold",
-        y=1.03
     )
+    fig.subplots_adjust(top=0.86, wspace=0.22, bottom=0.12, left=0.06, right=0.98)
 
-    # Color palette
-    c_true = "#1A365D"     # Deep Navy
-    c_pred = "#DD6B20"     # Warm Amber
-    c_safe = "#2B6CB0"     # Calming Slate Blue (Early)
-    c_danger = "#E53E3E"   # Crimson (Late)
-    c_grid = "#E2E8F0"
+    c_true = "#1A365D"
+    c_pred = "#DD6B20"
+    c_safe = "#2B6CB0"
+    c_danger = "#E53E3E"
 
-    # Panel 1: Trajectory Curve (Engine Units Sorted by Ground Truth)
+    # Panel 1: Trajectory Curve
     ax1 = axes[0]
     ax1.plot(range(1, n_engines + 1), y_t_sorted, label="Ground Truth RUL", color=c_true, lw=2.2)
     ax1.scatter(range(1, n_engines + 1), y_p_sorted, label=f"{model_name} Prediction", color=c_pred, s=26, alpha=0.85, zorder=4)
@@ -228,7 +191,7 @@ def plot_predictions(
         y_p_sorted,
         color=c_pred,
         alpha=0.15,
-        label="Residual Gap"
+        label="Residual Gap",
     )
     ax1.set_title("Test Units (Sorted by True RUL)", fontsize=11, fontweight="bold")
     ax1.set_xlabel("Engine Unit Index (Sorted)", fontsize=10)
@@ -236,21 +199,29 @@ def plot_predictions(
     ax1.legend(loc="upper left", frameon=True, fontsize=9)
     ax1.grid(True, linestyle="--", alpha=0.5)
 
-    # Panel 2: Asymmetric Error Distribution
+    # Panel 2: Error Distribution
     ax2 = axes[1]
-    sns.histplot(
-        diff,
-        kde=True,
-        bins=20,
-        ax=ax2,
-        color="#4A5568",
-        stat="density",
-        edgecolor="white",
-        alpha=0.6
-    )
+    if _HAS_SEABORN:
+        sns.histplot(
+            diff,
+            kde=True,
+            bins=20,
+            ax=ax2,
+            color="#4A5568",
+            stat="density",
+            edgecolor="white",
+            alpha=0.6,
+        )
+    else:
+        ax2.hist(
+            diff,
+            bins=20,
+            density=True,
+            color="#4A5568",
+            edgecolor="white",
+            alpha=0.6,
+        )
     ax2.axvline(0, color="#2D3748", linestyle="--", lw=1.5, label="Zero Error (d = 0)")
-    # Mark safe vs danger regions
-    ylim = ax2.get_ylim()
     ax2.axvspan(min(diff.min() - 2, -5), 0, color=c_safe, alpha=0.12, label=f"Early (Safe: {nasa_details['early_count']})")
     ax2.axvspan(0, max(diff.max() + 2, 5), color=c_danger, alpha=0.12, label=f"Late (Dangerous: {nasa_details['late_count']})")
     ax2.set_title(r"Prediction Error ($d_i = \hat{y} - y$)", fontsize=11, fontweight="bold")
@@ -259,7 +230,7 @@ def plot_predictions(
     ax2.legend(loc="upper right", frameon=True, fontsize=8.5)
     ax2.grid(True, linestyle="--", alpha=0.5)
 
-    # Panel 3: Parity Plot (True vs Predicted)
+    # Panel 3: Parity Plot
     ax3 = axes[2]
     max_val = max(float(y_t.max()), float(y_p.max())) + 10
     ax3.plot([0, max_val], [0, max_val], color="#2D3748", linestyle="--", lw=1.5, label="Ideal Line (y = x)")
@@ -269,9 +240,8 @@ def plot_predictions(
         [10, max_val + 10],
         color="#718096",
         alpha=0.15,
-        label="±10 Cycles Margin"
+        label="±10 Cycles Margin",
     )
-    # Scatter colored by error sign
     scatter_colors = np.where(diff >= 0, c_danger, c_safe)
     ax3.scatter(y_t, y_p, c=scatter_colors, s=32, alpha=0.75, edgecolors="none")
     ax3.set_xlim(0, max_val)
@@ -295,30 +265,17 @@ def evaluate_and_report(
     y_true: Union[np.ndarray, pd.Series, list],
     y_pred: Union[np.ndarray, pd.Series, list],
     model_name: str = "Model",
+    dataset: str = "FD001",
     output_dir: Optional[Union[str, Path]] = None,
     make_plots: bool = True,
-    clip_target_max: Optional[float] = 125.0
+    clip_target_max: Optional[float] = 125.0,
 ) -> Dict[str, Any]:
     """
-    Consolidate all evaluation metrics, print an ANSI formatted summary table,
-    save JSON metrics and plot evaluation diagnostics.
-
-    Parameters:
-        y_true: Ground truth RUL values.
-        y_pred: Predicted RUL values.
-        model_name: Name of the evaluated model.
-        output_dir: Optional directory to store report artifacts (e.g. 'experiments/').
-        make_plots: Whether to generate and save evaluation diagnostic plots.
-        clip_target_max: Maximum ceiling to clip ground truth (default: 125.0 to align
-                         with training piecewise linear ceiling). Set None for raw.
-
-    Returns:
-        Dict[str, Any] containing combined metrics, NASA breakdown, and artifact paths.
+    Consolidate metrics, print ANSI summary table, save JSON metrics, and optionally plot.
     """
     y_true_arr = np.asarray(y_true, dtype=np.float64).ravel()
     y_pred_arr = np.asarray(y_pred, dtype=np.float64).ravel()
 
-    # Align evaluation ceiling with piecewise training ceiling (default: 125.0)
     if clip_target_max is not None and clip_target_max > 0:
         y_true_eval = np.clip(y_true_arr, 0.0, float(clip_target_max))
     else:
@@ -329,6 +286,7 @@ def evaluate_and_report(
 
     combined_report: Dict[str, Any] = {
         "model_name": model_name,
+        "dataset": dataset,
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "n_samples": int(len(y_true_arr)),
         "clip_target_max": clip_target_max,
@@ -341,71 +299,68 @@ def evaluate_and_report(
     sep = "=" * 68
     sub_sep = "-" * 68
     print(f"\n{sep}")
-    print(f"       PREDICTIVE MAINTENANCE RUL EVALUATION REPORT: {model_name}")
+    print(f"       PREDICTIVE MAINTENANCE RUL EVALUATION: {model_name} [{dataset}]")
     print(sep)
     print(f" Sample Count: {len(y_true_arr)} engines | Evaluated: {combined_report['timestamp']}")
     print(sub_sep)
     print(f"  [Standard Regression Metrics]")
     print(f"    - Root Mean Squared Error (RMSE) : {reg_metrics['rmse']:>8.2f} cycles")
     print(f"    - Mean Absolute Error (MAE)      : {reg_metrics['mae']:>8.2f} cycles")
-    print(f"    - Coefficient of Determ. (R²)    : {reg_metrics['r2']:>8.4f}")
-    print(f"    - Mean Abs. Percentage Err (MAPE): {reg_metrics['mape']:>8.2f} %")
+    print(f"    - Coefficient of Determ. (R2)    : {reg_metrics['r2']:>8.4f}")
+    print(f"    - Mean Absolute Percentage (MAPE): {reg_metrics['mape']:>8.2f} %")
     print(sub_sep)
-    print(f"  [NASA PHM Asymmetric Scoring Function]")
-    print(f"    - Total NASA PHM Score (S)       : {nasa_score:>8.2f}")
-    print(f"    - Early Predictions (Safe)       : {nasa_details['early_count']:>4d} ({nasa_details['early_ratio_pct']:>5.1f}%) | Penalty: {nasa_details['early_penalty_sum']:>8.1f}")
-    print(f"    - Late Predictions  (Dangerous)  : {nasa_details['late_count']:>4d} ({nasa_details['late_ratio_pct']:>5.1f}%) | Penalty: {nasa_details['late_penalty_sum']:>8.1f}")
-    print(f"    - Max Early Error (Cycles)       : {nasa_details['max_early_error']:>8.2f}")
-    print(f"    - Max Late Error  (Cycles)       : {nasa_details['max_late_error']:>8.2f}")
-    print(f"    - Mean Error / Std Error         : {nasa_details['mean_error']:>6.2f} ± {nasa_details['std_error']:<5.2f} cycles")
+    print(f"  [NASA PHM 2008 Asymmetric Safety Scoring]")
+    print(f"    - Total NASA Score (S)           : {nasa_score:>8.2f} pts")
+    print(f"    - Safe / Early Predictions       : {nasa_details['early_count']:>4d} engines ({nasa_details['early_ratio_pct']:.1f} %)")
+    print(f"    - Dangerous / Late Predictions   : {nasa_details['late_count']:>4d} engines ({nasa_details['late_ratio_pct']:.1f} %)")
+    print(f"    - Max Late Error (Underestimate) : {nasa_details['max_late_error']:>8.2f} cycles")
+    print(f"    - Max Early Error (Overestimate) : {nasa_details['max_early_error']:>8.2f} cycles")
     print(f"{sep}\n")
 
     if output_dir:
         out_path = Path(output_dir)
-        metrics_dir = out_path / "models" if (out_path / "models").exists() or "experiments" in str(out_path) else out_path
-        metrics_dir.mkdir(parents=True, exist_ok=True)
+        out_path.mkdir(parents=True, exist_ok=True)
+        model_slug = model_name.lower().replace(" ", "_")
 
-        json_file = metrics_dir / f"{model_name.lower().replace(' ', '_')}_metrics.json"
-        with open(json_file, "w", encoding="utf-8") as f:
+        # Save JSON
+        json_path = out_path / f"{model_slug}_metrics_{dataset}.json"
+        with open(json_path, "w", encoding="utf-8") as f:
             json.dump(combined_report, f, indent=2)
-        combined_report["json_path"] = str(json_file)
-        print(f"[Metrics Saved] {json_file}")
 
+        # Generate plot
         if make_plots:
-            figures_dir = out_path / "figures"
-            figures_dir.mkdir(parents=True, exist_ok=True)
-            plot_file = figures_dir / f"{model_name.lower().replace(' ', '_')}_eval_plot.png"
-            fig = plot_predictions(y_true_eval, y_pred_arr, model_name=model_name, save_path=plot_file)
-            plt.close(fig)
-            combined_report["plot_path"] = str(plot_file)
+            fig_path = FIGURES_DIR / dataset / f"{model_slug}_eval_plot.png"
+            plot_predictions(y_true_eval, y_pred_arr, model_name=model_name, dataset=dataset, save_path=fig_path)
+            plt.close("all")
 
     return combined_report
 
-
+# Đã duyệt
 def log_to_leaderboard(
-    leaderboard_path: Union[str, Path],
-    model_name: str,
-    metrics: Dict[str, Any]
+    leaderboard_path: Union[str, Path] = LEADERBOARD_PATH,
+    model_name: str = "Model",
+    metrics: Optional[Dict[str, Any]] = None,
+    dataset: str = "FD001",
 ) -> pd.DataFrame:
     """
-    Log or update model performance record in a persistent CSV leaderboard.
-
-    Parameters:
-        leaderboard_path: Path to 'experiments/leaderboard.csv'.
-        model_name: Name of model to record.
-        metrics: Dictionary returned by evaluate_and_report or containing 'metrics' and 'nasa_score'.
-
-    Returns:
-        pd.DataFrame: Updated leaderboard table sorted by RMSE ascending.
+    Log or update model performance in the central leaderboard.
     """
-    lb_p = Path(leaderboard_path)
+    p = Path(leaderboard_path)
+    if p.is_dir() or p.suffix == "":
+        lb_p = p / "leaderboard.csv"
+    else:
+        lb_p = p
     lb_p.parent.mkdir(parents=True, exist_ok=True)
+
+    if metrics is None:
+        metrics = {}
 
     reg = metrics.get("metrics", metrics)
     nasa_score = metrics.get("nasa_score", 0.0)
     details = metrics.get("nasa_details", {})
 
     record = {
+        "Dataset": dataset,
         "Model": model_name,
         "Test_RMSE": float(reg.get("rmse", 0.0)),
         "Test_MAE": float(reg.get("mae", 0.0)),
@@ -420,43 +375,30 @@ def log_to_leaderboard(
 
     if lb_p.exists():
         df_lb = pd.read_csv(lb_p)
-        # Update existing model row or append new
-        if model_name in df_lb["Model"].values:
-            df_lb.loc[df_lb["Model"] == model_name, list(record.keys())] = list(record.values())
+        # Check if Dataset column exists, if not add it
+        if "Dataset" not in df_lb.columns:
+            df_lb["Dataset"] = "FD001"
+
+        mask = (df_lb["Model"] == model_name) & (df_lb["Dataset"] == dataset)
+        if mask.any():
+            df_lb.loc[mask, list(record.keys())] = list(record.values())
         else:
             df_lb = pd.concat([df_lb, pd.DataFrame([record])], ignore_index=True)
     else:
         df_lb = pd.DataFrame([record])
 
-    # Sort leaderboard by Test_RMSE ascending
-    df_lb = df_lb.sort_values(by="Test_RMSE", ascending=True).reset_index(drop=True)
+    df_lb = df_lb.sort_values(by=["Dataset", "Test_RMSE"], ascending=[True, True]).reset_index(drop=True)
     df_lb.to_csv(lb_p, index=False)
-    print(f"[Leaderboard Updated] {lb_p.resolve()}")
+    print(f"[Leaderboard Updated] Record logged in: {lb_p.resolve()}")
     return df_lb
 
 
 if __name__ == "__main__":
     print("Executing self-test for src.evaluate...")
-    # Synthetic ground truth & simulated predictions
     np.random.seed(42)
     y_test_mock = np.random.uniform(10, 130, size=100)
-    # Model predictions with realistic noise
     noise = np.random.normal(loc=-2, scale=12, size=100)
     y_pred_mock = np.clip(y_test_mock + noise, 0, 125)
 
-    report = evaluate_and_report(
-        y_true=y_test_mock,
-        y_pred=y_pred_mock,
-        model_name="SelfTest_Baseline",
-        output_dir=Path(__file__).resolve().parent.parent / "experiments",
-        make_plots=True
-    )
-
-    lb = log_to_leaderboard(
-        leaderboard_path=Path(__file__).resolve().parent.parent / "experiments" / "leaderboard.csv",
-        model_name="SelfTest_Baseline",
-        metrics=report
-    )
-    print("\nCurrent Leaderboard Preview:")
-    print(lb.to_string())
-    print("\nSelf-test src.evaluate completed successfully.")
+    rep = evaluate_and_report(y_test_mock, y_pred_mock, model_name="SelfTest_Baseline", dataset="FD001")
+    print("Self-test passed!")

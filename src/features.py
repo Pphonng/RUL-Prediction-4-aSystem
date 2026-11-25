@@ -1,476 +1,403 @@
 """
-Feature Engineering and Sequence Windowing Module for NASA C-MAPSS Dataset.
+Feature Engineering and Sequence Windowing Module for NASA C-MAPSS.
 
-This module provides tabular time-domain statistical feature extraction for classical ML
-(XGBoost, Random Forest, Ridge), sliding-window 3D tensor extraction (N, W, D) for deep
-learning sequence models (CNN, LSTM, BiLSTM, Transformer), engine-level train/validation
-splitting, and artifact persistence utilities.
+This module provides:
+  1. Engine-level Train / Validation splitting (Anti-leakage).
+  2. Tabular time-domain statistical feature extraction for ML models (XGBoost, Ridge).
+  3. Sliding-window 3D tensor extraction (N, W, C) for deep sequence models (CNN-LSTM, LSTM).
+  4. End-to-end dataset caching into data/processed/<SUBSET>/.
 """
 
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
-import joblib
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 import pandas as pd
-project_root = r"C:/Users/phong/Documents/GitHub/RUL-Prediction-4-aSystem"
 
-try:
-    from src.data_loader import load_cmapss_data
-    from src.preprocessing import (
-        CMapssScaler,
-        DROP_COLUMNS,
-        MAX_RUL_CLIP,
-        OPTIMAL_WINDOW_SIZE,
-        SELECTED_SENSORS,
-        add_rul_labels,
-        prune_uninformative_features,
-        smooth_sensor_signals,
-    )
-except (ImportError, ModuleNotFoundError):
-    from data_loader import load_cmapss_data
-    from preprocessing import (
-        CMapssScaler,
-        DROP_COLUMNS,
-        MAX_RUL_CLIP,
-        OPTIMAL_WINDOW_SIZE,
-        SELECTED_SENSORS,
-        add_rul_labels,
-        prune_uninformative_features,
-        smooth_sensor_signals,
-    )
+from src.config import (
+    ALL_SENSORS_21,
+    MAX_RUL_CLIP,
+    PROCESSED_DATA_DIR,
+    SELECTED_SENSORS_14,
+    WINDOW_SIZES,
+)
+from src.preprocessing import preprocess_dataset
 
-
+# Đã duyệt
 def split_train_val_units(
     df: pd.DataFrame,
     val_ratio: float = 0.2,
-    random_state: int = 42
+    random_state: int = 42,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Split time-series dataset into training and validation subsets partitioned strictly
-    by unique unit_number (engine entity) to eliminate cross-cycle temporal data leakage.
-
     Args:
         df: Input DataFrame containing 'unit_number'.
-        val_ratio: Fraction of engines to allocate to validation split (default: 0.2).
-        random_state: Random seed for reproducible unit partitioning.
+        val_ratio: Proportion of engine units allocated to validation (default: 0.2).
+        random_state: Seed for reproducible random splitting.
 
     Returns:
-        Tuple[pd.DataFrame, pd.DataFrame]:
-            - train_df: Training DataFrame containing (1 - val_ratio) of engines.
-            - val_df: Validation DataFrame containing val_ratio of engines.
+        Tuple of (train_df, val_df).
     """
-    unique_units = np.sort(df['unit_number'].unique())
-    n_total = len(unique_units)
-    n_val = int(np.round(n_total * val_ratio))
-
+    unique_units = df["unit_number"].unique()
     rng = np.random.RandomState(random_state)
-    val_units = set(rng.choice(unique_units, size=n_val, replace=False))
-    train_units = [u for u in unique_units if u not in val_units]
+    shuffled_units = rng.permutation(unique_units) # -> trộn các unit (engines) lại ngẫu nhiên
 
-    train_df = df[df['unit_number'].isin(train_units)].copy().reset_index(drop=True)
-    val_df = df[df['unit_number'].isin(val_units)].copy().reset_index(drop=True)
+    val_count = int(np.ceil(len(unique_units) * val_ratio))
+    val_units = set(shuffled_units[:val_count])
+    train_units = set(shuffled_units[val_count:])
+
+    train_df = df[df["unit_number"].isin(train_units)].copy().reset_index(drop=True)
+    val_df = df[df["unit_number"].isin(val_units)].copy().reset_index(drop=True)
 
     return train_df, val_df
 
-
+# Tạo các đặc trưng mới (các đại lượng thống kê w=10) -> đã duyệt
 def extract_time_domain_features(
     df: pd.DataFrame,
     sensor_cols: Optional[List[str]] = None,
-    window: int = 10
+    window: int = 10,
 ) -> pd.DataFrame:
     """
-    Extract rolling time-domain statistical summary features per engine unit for
-    traditional tabular machine learning models (Ridge, Random Forest, XGBoost, LightGBM).
-
-    For each sensor channel, computes:
-      - Rolling mean (local level)
-      - Rolling standard deviation (local volatility)
-      - Rolling min and max (local envelope)
-      - Difference between current value and rolling mean (local anomaly signal)
-      - Trend / rate of change over the window (degradation velocity)
+    Trích xuất đặc trưng thống kê dạng trượt (Mean, Std, Min, Max, Diff, Trend)
+    mỗi đơn vị động cơ cho Tabular Machine Learning models (e.g. XGBoost).
 
     Args:
-        df: Input DataFrame containing 'unit_number', 'time_cycles', and sensor columns.
-        sensor_cols: List of sensor columns to process. Defaults to SELECTED_SENSORS.
-        window: Window size for rolling statistics (default: 10).
+        df: DataFrame chứa 'unit_number', 'time_cycles' và sensor columns.
+        sensor_cols: Danh sách sensor cần trích xuất đặc trưng.
+        window: Rolling window size (default: 10 cycles).
 
     Returns:
-        pd.DataFrame: New DataFrame containing original columns plus engineered statistical features.
+        pd.DataFrame: Tabular DataFrame enriched with rolling features.
     """
+    cols = sensor_cols or [c for c in df.columns if c.startswith("s_")]
     df_out = df.copy()
-    sensors = (
-        [c for c in SELECTED_SENSORS if c in df_out.columns]
-        if sensor_cols is None
-        else sensor_cols
-    )
 
-    feature_dfs = []
+    # Sort để đảm bảo thứ tự (đặc thù kiểu dữ liệu chuỗi thời gian)
+    df_out = df_out.sort_values(by=["unit_number", "time_cycles"]).reset_index(drop=True)
+    grouped = df_out.groupby("unit_number")[cols]
 
-    for sensor in sensors:
-        grouped = df_out.groupby('unit_number')[sensor]
+    # 1. Rolling Mean
+    roll_mean = grouped.transform(lambda x: x.rolling(window=window, min_periods=1).mean())
+    roll_mean.columns = [f"{c}_roll_mean" for c in cols]
 
-        roll_mean = grouped.transform(lambda x: x.rolling(window=window, min_periods=1).mean())
-        roll_std = grouped.transform(
-            lambda x: x.rolling(window=window, min_periods=1).std().fillna(0.0)
-        )
-        roll_min = grouped.transform(lambda x: x.rolling(window=window, min_periods=1).min())
-        roll_max = grouped.transform(lambda x: x.rolling(window=window, min_periods=1).max())
-        diff = df_out[sensor] - roll_mean
+    # 2. Rolling Std
+    roll_std = grouped.transform(lambda x: x.rolling(window=window, min_periods=1).std()).fillna(0.0)
+    roll_std.columns = [f"{c}_roll_std" for c in cols]
 
-        # Trend over window: (current - first in window) / step
-        trend = grouped.transform(
-            lambda x: (x - x.shift(window - 1)).fillna(0.0) / float(window)
-        )
+    # 3. Rolling Min
+    roll_min = grouped.transform(lambda x: x.rolling(window=window, min_periods=1).min())
+    roll_min.columns = [f"{c}_roll_min" for c in cols]
 
-        sensor_features = pd.DataFrame(
-            {
-                f'{sensor}_mean': roll_mean,
-                f'{sensor}_std': roll_std,
-                f'{sensor}_min': roll_min,
-                f'{sensor}_max': roll_max,
-                f'{sensor}_diff': diff,
-                f'{sensor}_trend': trend,
-            },
-            index=df_out.index,
-        )
-        feature_dfs.append(sensor_features)
+    # 4. Rolling Max
+    roll_max = grouped.transform(lambda x: x.rolling(window=window, min_periods=1).max())
+    roll_max.columns = [f"{c}_roll_max" for c in cols]
 
-    all_engineered = pd.concat(feature_dfs, axis=1)
-    return pd.concat([df_out, all_engineered], axis=1)
+    # 5. Immediate Difference (x_t - x_{t-1})
+    roll_diff = grouped.transform(lambda x: x.diff().fillna(0.0))
+    roll_diff.columns = [f"{c}_roll_diff" for c in cols]
 
+    # 6. Trend over window (x_t - x_{t-W})
+    roll_trend = grouped.transform(lambda x: (x - x.shift(window)).fillna(0.0))
+    roll_trend.columns = [f"{c}_roll_trend" for c in cols]
 
+    feature_blocks = [df_out, roll_mean, roll_std, roll_min, roll_max, roll_diff, roll_trend]
+    enriched_df = pd.concat(feature_blocks, axis=1)
+
+    return enriched_df
+
+# Tạo cửa sổ trượt 3D -> đã duyệt
 def create_sliding_windows_3d(
     df: pd.DataFrame,
-    sequence_length: int = OPTIMAL_WINDOW_SIZE,
-    feature_cols: Optional[List[str]] = None,
-    target_col: Optional[str] = 'RUL_piecewise'
-) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    sequence_length: int = 30,
+    sensor_cols: Optional[List[str]] = None,
+    target_col: str = "RUL_piecewise",
+) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Generate 3D sliding window tensors of shape (N_samples, sequence_length, n_features)
-    and 1D target arrays for time-series neural networks (1D-CNN, LSTM, BiLSTM, Transformer).
-
-    For each engine with lifespan T >= sequence_length:
-      - Exactly (T - sequence_length + 1) overlapping windows are generated.
-      - The target for each window is the RUL value at the final cycle of that window.
+    Tạo cửa sổ trượt 3D cho mô hình deep learning sử dụng sliding_window_view
+    kết hợp cấp phát bộ nhớ tĩnh (pre-allocation) để đạt hiệu năng C-level tối đa.
 
     Args:
-        df: DataFrame containing multivariate time-series data.
-        sequence_length: Sliding window length (W, default: 30).
-        feature_cols: List of feature columns. Defaults to SELECTED_SENSORS.
-        target_col: Column name of target variable. If None, target array is None.
+        df: Input DataFrame chứa 'unit_number', sensor columns và target_col.
+        sequence_length: Chiều dài cửa sổ trượt temporal (W).
+        sensor_cols: Danh sách các cột cảm biến đưa vào tensor 3D.
+        target_col: Tên cột nhãn RUL tại điểm cắt của cửa sổ.
 
     Returns:
-        Tuple[np.ndarray, Optional[np.ndarray]]:
-            - X: 3D float32 array of shape (N, sequence_length, n_features).
-            - y: 1D float32 array of shape (N,) containing corresponding RUL targets.
+        Tuple of (X_arr, y_arr):
+            - X_arr: Mảng 3D shape (N_samples, sequence_length, num_sensors), float32.
+            - y_arr: Mảng 1D shape (N_samples,), float32.
     """
-    features = (
-        [c for c in SELECTED_SENSORS if c in df.columns]
-        if feature_cols is None
-        else feature_cols
-    )
+    cols = sensor_cols or [c for c in df.columns if c.startswith("s_")]
+    num_sensors = len(cols)
+    has_target = target_col in df.columns
 
-    x_list: List[np.ndarray] = []
-    y_list: List[np.ndarray] = []
-
-    for _, unit_df in df.groupby('unit_number'):
-        num_cycles = len(unit_df)
-        if num_cycles < sequence_length:
-            continue
-
-        feat_values = unit_df[features].values.astype(np.float32)
-
-        if target_col is not None and target_col in unit_df.columns:
-            target_values = unit_df[target_col].values.astype(np.float32)
-
-        n_windows = num_cycles - sequence_length + 1
-        for i in range(n_windows):
-            x_list.append(feat_values[i : i + sequence_length])
-            if target_col is not None and target_col in unit_df.columns:
-                y_list.append(target_values[i + sequence_length - 1])
-
-    if not x_list:
-        n_feat = len(features)
+    if df.empty:
         return (
-            np.empty((0, sequence_length, n_feat), dtype=np.float32),
-            np.empty((0,), dtype=np.float32) if target_col else None,
+            np.empty((0, sequence_length, num_sensors), dtype=np.float32),
+            np.empty(0, dtype=np.float32),
         )
 
-    x_arr = np.array(x_list, dtype=np.float32)
-    y_arr = np.array(y_list, dtype=np.float32) if y_list else None
+    # Đảm bảo dữ liệu được gom cụm liên tục theo unit_number
+    if not df["unit_number"].is_monotonic_increasing:
+        sort_cols = ["unit_number", "time_cycles"] if "time_cycles" in df.columns else ["unit_number"]
+        df = df.sort_values(sort_cols)
 
-    return x_arr, y_arr
+    unit_col = df["unit_number"].values
+    sensor_data = np.ascontiguousarray(df[cols].values, dtype=np.float32)
 
+    # 1. Tìm các điểm chia cắt giữa các unit_number bằng vectorization
+    split_indices = np.where(unit_col[:-1] != unit_col[1:])[0] + 1
+    engine_sensor_splits = np.split(sensor_data, split_indices)
 
+    # 2. Tính số lượng cửa sổ hợp lệ cho từng động cơ
+    engine_lengths = np.diff(np.concatenate(([0], split_indices, [len(unit_col)])))
+    valid_counts = np.maximum(0, engine_lengths - sequence_length + 1)
+    total_windows = int(np.sum(valid_counts))
+
+    if total_windows == 0:
+        return (
+            np.empty((0, sequence_length, num_sensors), dtype=np.float32),
+            np.empty(0, dtype=np.float32),
+        )
+
+    # 3. Cấp phát trước toàn bộ mảng đích (Pre-allocation)
+    X_arr = np.empty((total_windows, sequence_length, num_sensors), dtype=np.float32)
+    y_arr = np.empty(total_windows, dtype=np.float32) if has_target else np.empty(0, dtype=np.float32)
+
+    if has_target:
+        target_data = df[target_col].values.astype(np.float32)
+        engine_target_splits = np.split(target_data, split_indices)
+    else:
+        engine_target_splits = [None] * len(engine_sensor_splits)
+
+    # 4. Trích xuất cửa sổ ở tầng C bằng sliding_window_view và ghi trực tiếp
+    curr_idx = 0
+    for ev, tv, k in zip(engine_sensor_splits, engine_target_splits, valid_counts):
+        if k <= 0:
+            continue
+        windows = sliding_window_view(ev, (sequence_length, num_sensors))[:, 0, :, :]
+        X_arr[curr_idx : curr_idx + k] = windows
+        if has_target:
+            y_arr[curr_idx : curr_idx + k] = tv[sequence_length - 1 :]
+        curr_idx += k
+
+    return X_arr, y_arr
+
+# Đã duyệt
 def create_test_sliding_windows_3d(
     test_df: pd.DataFrame,
     test_rul_df: pd.DataFrame,
-    sequence_length: int = OPTIMAL_WINDOW_SIZE,
-    feature_cols: Optional[List[str]] = None
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    sequence_length: int = 30,
+    sensor_cols: Optional[List[str]] = None,
+    max_rul: int = MAX_RUL_CLIP,
+) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Extract the official NASA C-MAPSS benchmark evaluation windows for censored test engines.
-
-    For each test engine, takes the final `sequence_length` cycles before censorship
-    (the point of inspection) and pairs it with the true ground-truth RUL at that endpoint.
+    Extract the EXACT LAST sliding window of length W for each test engine.
 
     Args:
-        test_df: Censored test DataFrame containing 'unit_number' and features.
-        test_rul_df: Ground-truth RUL DataFrame containing ['unit_number', 'RUL_ground_truth'].
-        sequence_length: Sliding window length (W, default: 30).
-        feature_cols: List of feature columns. Defaults to SELECTED_SENSORS.
+        test_df: Test DataFrame with censored engine trajectories.
+        test_rul_df: Ground truth RUL values for each test engine.
+        sequence_length: Length of window (W).
+        sensor_cols: List of sensor columns.
+        max_rul: Upper clip boundary for piecewise RUL.
 
     Returns:
-        Tuple[np.ndarray, np.ndarray, np.ndarray]:
-            - X_test_last: 3D array of shape (N_test_engines, sequence_length, n_features).
-            - y_test_last: 1D array of shape (N_test_engines,) containing ground-truth RUL.
-            - unit_ids: 1D array of engine IDs in matching order.
-
-    Raises:
-        ValueError: If any test engine has fewer cycles than sequence_length.
+        Tuple of (X_test, y_test):
+            - X_test: Shape (N_engines, sequence_length, num_sensors), float32.
+            - y_test: Shape (N_engines,), float32 clipped RUL.
     """
-    features = (
-        [c for c in SELECTED_SENSORS if c in test_df.columns]
-        if feature_cols is None
-        else feature_cols
-    )
+    cols = sensor_cols or [c for c in test_df.columns if c.startswith("s_")]
+    X_test_list = []
+    y_test_list = []
 
-    rul_dict = dict(zip(test_rul_df['unit_number'], test_rul_df['RUL_ground_truth']))
-    sorted_units = np.sort(test_df['unit_number'].unique())
+    # Map unit_number to ground truth RUL
+    rul_map = dict(zip(test_rul_df["unit_number"], test_rul_df["RUL"]))
 
-    x_test_list: List[np.ndarray] = []
-    y_test_list: List[float] = []
-    unit_id_list: List[int] = []
+    for unit_id, engine_df in test_df.groupby("unit_number"):
+        engine_values = engine_df[cols].values
+        n_cycles = len(engine_values)
 
-    for unit in sorted_units:
-        unit_df = test_df[test_df['unit_number'] == unit]
-        if len(unit_df) < sequence_length:
-            raise ValueError(
-                f"Test engine #{unit} has only {len(unit_df)} cycles, "
-                f"which is less than sequence_length={sequence_length}."
-            )
+        if n_cycles < sequence_length:
+            # Replicate first frame if trajectory is unexpectedly shorter than W
+            pad_len = sequence_length - n_cycles
+            pad_block = np.repeat(engine_values[:1], pad_len, axis=0)
+            window = np.vstack([pad_block, engine_values])
+        else:
+            window = engine_values[-sequence_length:]
 
-        # Extract last sequence_length cycles
-        last_window = unit_df.iloc[-sequence_length:][features].values.astype(np.float32)
-        x_test_list.append(last_window)
-        y_test_list.append(float(rul_dict[unit]))
-        unit_id_list.append(int(unit))
+        X_test_list.append(window)
 
-    x_test_arr = np.array(x_test_list, dtype=np.float32)
-    y_test_arr = np.array(y_test_list, dtype=np.float32)
-    unit_ids_arr = np.array(unit_id_list, dtype=np.int32)
+        true_rul = rul_map.get(unit_id, 0.0)
+        clipped_rul = min(float(true_rul), float(max_rul))
+        y_test_list.append(clipped_rul)
 
-    return x_test_arr, y_test_arr, unit_ids_arr
+    X_test = np.asarray(X_test_list, dtype=np.float32)
+    y_test = np.asarray(y_test_list, dtype=np.float32)
 
+    return X_test, y_test
 
-def save_processed_artifacts(
-    output_base_dir: Union[str, Path],
-    x_train: np.ndarray,
-    y_train: np.ndarray,
-    x_val: np.ndarray,
-    y_val: np.ndarray,
-    x_test: np.ndarray,
-    y_test: np.ndarray,
-    scaler: CMapssScaler,
-    train_tabular: Optional[pd.DataFrame] = None,
-    val_tabular: Optional[pd.DataFrame] = None,
-    test_tabular_last: Optional[pd.DataFrame] = None
-) -> Dict[str, Path]:
-    """
-    Persist preprocessed tensors, tabular DataFrames, and fitted scaler to data/ subdirectories.
-
-    Directories created:
-      - output_base_dir/train/
-      - output_base_dir/val/
-      - output_base_dir/test/
-
-    Returns:
-        Dict[str, Path]: Paths to saved files.
-    """
-    base = Path(output_base_dir)
-    train_dir = base / 'train'
-    val_dir = base / 'val'
-    test_dir = base / 'test'
-
-    for d in (train_dir, val_dir, test_dir):
-        d.mkdir(parents=True, exist_ok=True)
-
-    saved_paths: Dict[str, Path] = {}
-
-    # Save 3D Tensors
-    np.save(train_dir / 'X_train.npy', x_train)
-    np.save(train_dir / 'y_train.npy', y_train)
-    np.save(val_dir / 'X_val.npy', x_val)
-    np.save(val_dir / 'y_val.npy', y_val)
-    np.save(test_dir / 'X_test_last.npy', x_test)
-    np.save(test_dir / 'y_test_last.npy', y_test)
-
-    saved_paths['X_train'] = train_dir / 'X_train.npy'
-    saved_paths['y_train'] = train_dir / 'y_train.npy'
-    saved_paths['X_val'] = val_dir / 'X_val.npy'
-    saved_paths['y_val'] = val_dir / 'y_val.npy'
-    saved_paths['X_test_last'] = test_dir / 'X_test_last.npy'
-    saved_paths['y_test_last'] = test_dir / 'y_test_last.npy'
-
-    # Save Scaler
-    scaler_path = project_root + '/experiments/scaler/cmapss_scaler_FD001.joblib'
-    scaler.save(scaler_path)
-    saved_paths['scaler'] = scaler_path
-
-    # Save Tabular DataFrames if provided
-    if train_tabular is not None:
-        p = train_dir / 'train_tabular.csv'
-        train_tabular.to_csv(p, index=False)
-        saved_paths['train_tabular'] = p
-
-    if val_tabular is not None:
-        p = val_dir / 'val_tabular.csv'
-        val_tabular.to_csv(p, index=False)
-        saved_paths['val_tabular'] = p
-
-    if test_tabular_last is not None:
-        p = test_dir / 'test_tabular_last.csv'
-        test_tabular_last.to_csv(p, index=False)
-        saved_paths['test_tabular_last'] = p
-
-    return saved_paths
-
-
-def run_fd001_pipeline(
-    raw_dir: Union[str, Path] = 'data/raw',
-    output_dir: Union[str, Path] = 'data',
-    sequence_length: int = OPTIMAL_WINDOW_SIZE,
-    max_rul: int = MAX_RUL_CLIP,
+# Đã duyệt
+def prepare_and_cache_dataset(
+    subset: str = "FD001",
+    sequence_length: Optional[int] = None,
+    sensor_mode: str = "all",
+    use_regime_clustering: bool = False,
     val_ratio: float = 0.2,
-    random_state: int = 42,
-    scaler_type: str = 'minmax',
-    feature_range: Tuple[float, float] = (-1.0, 1.0),
-    smoothing_method: str = 'ema',
-    smoothing_alpha: float = 0.3
-) -> Dict[str, Union[Tuple, Dict]]:
+) -> Dict[str, Union[np.ndarray, pd.DataFrame]]:
     """
-    Execute the complete end-to-end preprocessing, scaling, smoothing, and feature engineering
-    pipeline for NASA C-MAPSS FD001.
+    Full pipeline execution: Clean -> Split -> Extract Tabular & 3D Tensors -> Cache.
 
-    Guarantees:
-      1. Zero cross-engine data leakage (scaler fit on train units only).
-      2. Zero padding on test sequences (sequence_length <= min test trajectory = 31).
-      3. Piecewise linear RUL clipping at max_rul (125).
-      4. Complete uninformative feature pruning (10 columns dropped, 14 sensors retained).
-      5. Full artifact persistence to data/train, data/val, data/test.
+    Args:
+        subset: One of ('FD001', 'FD002', 'FD003', 'FD004', 'ALL', 'UNIFIED').
+        sequence_length: Window size W. If None, chosen automatically from WINDOW_SIZES.
+        sensor_mode: 'all' (21 sensors) or 'selected14' (14 sensors).
+        use_regime_clustering: Whether to force K-Means normalization.
+        val_ratio: Validation split ratio (default: 0.2).
 
     Returns:
-        Dict: Pipeline execution summary and array shapes.
+        Dictionary of prepared arrays and tabular dataframes.
     """
-    # 1. Ingestion
-    raw_train, raw_test, test_rul = load_cmapss_data('FD001', raw_dir=raw_dir)
+    subset_upper = subset.upper()
+    if subset_upper == "UNIFIED":
+        subset_upper = "ALL"
 
-    # 2. Target Engineering (Train only)
-    train_labeled = add_rul_labels(raw_train, max_rul=max_rul)
+    valid_options = ("FD001", "FD002", "FD003", "FD004", "ALL")
+    if subset_upper not in valid_options:
+        raise ValueError(f"Subset '{subset}' không hợp lệ. Phải là một trong {valid_options} hoặc 'UNIFIED'.")
 
-    # 3. Pruning
-    train_pruned = prune_uninformative_features(train_labeled)
-    test_pruned = prune_uninformative_features(raw_test)
+    is_universal = (subset_upper == "ALL")
 
-    # 4. Signal Smoothing
-    train_smoothed = smooth_sensor_signals(
-        train_pruned, method=smoothing_method, alpha=smoothing_alpha
-    )
-    test_smoothed = smooth_sensor_signals(
-        test_pruned, method=smoothing_method, alpha=smoothing_alpha
-    )
+    # Xử lý đặc thù cho trường hợp subset = 'ALL' (Universal General Model):
+    if is_universal:
+        # 1. Bắt buộc kích hoạt Regime Clustering (K-Means, k=6) vì ALL chứa đa chế độ bay (FD002, FD004)
+        use_regime_clustering = True
 
-    # 5. Engine-level Train/Val Split
-    train_split, val_split = split_train_val_units(
-        train_smoothed, val_ratio=val_ratio, random_state=random_state
-    )
+        # 2. Bắt buộc sử dụng trọn vẹn 21 cảm biến để không làm mất biomarker s_10 và các kênh đảo cực của FD003/FD004
+        if sensor_mode == "selected14":
+            print("[Warning] Universal Model (ALL) yêu cầu đủ 21 kênh cảm biến. Tự động chuyển sensor_mode sang 'all'.")
+            sensor_mode = "all"
 
-    # 6. Anti-Leakage Scaling (Fit on Train ONLY)
-    scaler = CMapssScaler(scaler_type=scaler_type, feature_range=feature_range)
-    train_scaled = scaler.fit_transform(train_split, feature_cols=SELECTED_SENSORS)
-    val_scaled = scaler.transform(val_split, feature_cols=SELECTED_SENSORS)
-    test_scaled = scaler.transform(test_smoothed, feature_cols=SELECTED_SENSORS)
+        # 3. Khống chế cửa sổ trượt chuẩn W=15 để tuân thủ 100% Zero-Padding = 0 trên toàn bộ 4 tập test (T_min FD004 = 19)
+        if sequence_length is not None and sequence_length > 15:
+            print(
+                f"[Warning] sequence_length={sequence_length} vượt quá T_min của FD004 (19 chu kỳ). "
+                f"Tự động đặt lại W=15 để đảm bảo 100% test engines không bị padding."
+            )
+            seq_len = 15
+        else:
+            seq_len = sequence_length or WINDOW_SIZES.get("ALL", 15)
+    else:
+        # Tự động kích hoạt regime clustering cho các tập đa chế độ bay FD002, FD004
+        if subset_upper in ("FD002", "FD004"):
+            use_regime_clustering = True
+        seq_len = sequence_length or WINDOW_SIZES.get(subset_upper, 15)
 
-    # 7. Sliding Window 3D Tensors
-    x_train, y_train = create_sliding_windows_3d(
-        train_scaled, sequence_length=sequence_length, feature_cols=SELECTED_SENSORS
-    )
-    x_val, y_val = create_sliding_windows_3d(
-        val_scaled, sequence_length=sequence_length, feature_cols=SELECTED_SENSORS
-    )
-    x_test_last, y_test_last, test_units = create_test_sliding_windows_3d(
-        test_scaled, test_rul, sequence_length=sequence_length, feature_cols=SELECTED_SENSORS
-    )
+    if sensor_mode == "selected14":
+        sensor_cols = SELECTED_SENSORS_14.copy()
+    else:
+        sensor_cols = ALL_SENSORS_21.copy()
 
-    # 8. Tabular Feature Engineering (Rolling statistics)
-    train_tab = extract_time_domain_features(train_scaled, sensor_cols=SELECTED_SENSORS)
-    val_tab = extract_time_domain_features(val_scaled, sensor_cols=SELECTED_SENSORS)
-    test_tab_full = extract_time_domain_features(test_scaled, sensor_cols=SELECTED_SENSORS)
+    print(f"\n==================================================================")
+    print(f" Preparing Artifacts: Subset={subset_upper}, W={seq_len}, Sensors={len(sensor_cols)}, RegimeClustering={use_regime_clustering}")
+    print(f"==================================================================")
 
-    # For test tabular baseline, extract last cycle for each test unit
-    test_tab_last = (
-        test_tab_full.groupby('unit_number').last().reset_index()
-    )
-    test_tab_last['RUL_ground_truth'] = test_tab_last['unit_number'].map(
-        dict(zip(test_rul['unit_number'], test_rul['RUL_ground_truth']))
+    # 1. Preprocess & Normalize
+    train_df, test_df, test_rul_df, scaler, clusterer = preprocess_dataset(
+        subset=subset_upper,
+        use_regime_clustering=use_regime_clustering,
+        sensor_cols=sensor_cols,
     )
 
-    # 9. Save Artifacts
-    saved_files = save_processed_artifacts(
-        output_base_dir=output_dir,
-        x_train=x_train,
-        y_train=y_train,
-        x_val=x_val,
-        y_val=y_val,
-        x_test=x_test_last,
-        y_test=y_test_last,
-        scaler=scaler,
-        train_tabular=train_tab,
-        val_tabular=val_tab,
-        test_tabular_last=test_tab_last,
-    )
+    # 2. Train / Val Engine Split (Phân tầng theo từng subset nếu là ALL để đảm bảo cân bằng)
+    if is_universal and "subset" in train_df.columns:
+        print("[Split] Thực hiện Stratified Engine Split theo từng subset con (FD001-FD004)...")
+        train_parts, val_parts = [], []
+        for sub_name, sub_df in train_df.groupby("subset"):
+            tr_part, val_part = split_train_val_units(sub_df, val_ratio=val_ratio)
+            train_parts.append(tr_part)
+            val_parts.append(val_part)
+        train_split = pd.concat(train_parts, ignore_index=True)
+        val_split = pd.concat(val_parts, ignore_index=True)
+    else:
+        train_split, val_split = split_train_val_units(train_df, val_ratio=val_ratio)
+
+    print(f"[Split] Train engines: {train_split['unit_number'].nunique()}, Val engines: {val_split['unit_number'].nunique()}")
+
+    # 3. 3D Sequence Tensors
+    print(f"[Windowing] Building 3D sequence tensors (W={seq_len})...")
+    X_train, y_train = create_sliding_windows_3d(train_split, sequence_length=seq_len, sensor_cols=sensor_cols)
+    X_val, y_val = create_sliding_windows_3d(val_split, sequence_length=seq_len, sensor_cols=sensor_cols)
+    X_test, y_test = create_test_sliding_windows_3d(test_df, test_rul_df, sequence_length=seq_len, sensor_cols=sensor_cols)
+
+    print(f"[Tensors] X_train: {X_train.shape}, y_train: {y_train.shape}")
+    print(f"[Tensors] X_val:   {X_val.shape}, y_val:   {y_val.shape}")
+    print(f"[Tensors] X_test:  {X_test.shape}, y_test:  {y_test.shape}")
+
+    # 4. Tabular Feature Extraction (for XGBoost)
+    print(f"[Tabular] Extracting rolling statistical features...")
+    train_tab = extract_time_domain_features(train_split, sensor_cols=sensor_cols)
+    val_tab = extract_time_domain_features(val_split, sensor_cols=sensor_cols)
+    test_tab = extract_time_domain_features(test_df, sensor_cols=sensor_cols)
+
+    # Lấy chu kỳ quan sát cuối cùng cho tập test dạng bảng và gán nhãn ground truth RUL
+    test_tab_last = test_tab.groupby("unit_number").last().reset_index()
+    rul_map = dict(zip(test_rul_df["unit_number"], test_rul_df["RUL"]))
+    test_tab_last["RUL"] = test_tab_last["unit_number"].map(rul_map).astype(float)
+    test_tab_last["RUL_piecewise"] = test_tab_last["RUL"].clip(upper=MAX_RUL_CLIP)
+
+    # 5. Persist to data/processed/<SUBSET>/
+    out_dir = PROCESSED_DATA_DIR / subset_upper
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    np.save(out_dir / "X_train.npy", X_train)
+    np.save(out_dir / "y_train.npy", y_train)
+    np.save(out_dir / "X_val.npy", X_val)
+    np.save(out_dir / "y_val.npy", y_val)
+    np.save(out_dir / "X_test_last.npy", X_test)
+    np.save(out_dir / "y_test_last.npy", y_test)
+
+    train_tab.to_parquet(out_dir / "train_tabular.parquet", index=False)
+    val_tab.to_parquet(out_dir / "val_tabular.parquet", index=False)
+    test_tab_last.to_parquet(out_dir / "test_tabular_last.parquet", index=False)
+
+    print(f"[Storage] Successfully cached processed arrays in: {out_dir}")
+
+    # Đồng bộ sang UNIFIED nếu là ALL để đảm bảo tính tương thích chéo
+    if is_universal:
+        unified_dir = PROCESSED_DATA_DIR / "UNIFIED"
+        unified_dir.mkdir(parents=True, exist_ok=True)
+        for fname in ["X_train.npy", "y_train.npy", "X_val.npy", "y_val.npy", "X_test_last.npy", "y_test_last.npy"]:
+            np.save(unified_dir / fname, np.load(out_dir / fname))
+        train_tab.to_parquet(unified_dir / "train_tabular.parquet", index=False)
+        val_tab.to_parquet(unified_dir / "val_tabular.parquet", index=False)
+        test_tab_last.to_parquet(unified_dir / "test_tabular_last.parquet", index=False)
+        print(f"[Storage] Mirrored cache to UNIFIED directory: {unified_dir}")
 
     return {
-        'shapes': {
-            'X_train': x_train.shape,
-            'y_train': y_train.shape,
-            'X_val': x_val.shape,
-            'y_val': y_val.shape,
-            'X_test_last': x_test_last.shape,
-            'y_test_last': y_test_last.shape,
-            'train_tabular': train_tab.shape,
-            'val_tabular': val_tab.shape,
-            'test_tabular_last': test_tab_last.shape,
-        },
-        'units': {
-            'train_units': int(train_split['unit_number'].nunique()),
-            'val_units': int(val_split['unit_number'].nunique()),
-            'test_units': int(len(test_units)),
-        },
-        'saved_files': {k: str(v) for k, v in saved_files.items()},
+        "X_train": X_train,
+        "y_train": y_train,
+        "X_val": X_val,
+        "y_val": y_val,
+        "X_test": X_test,
+        "y_test": y_test,
+        "train_tabular": train_tab,
+        "val_tabular": val_tab,
+        "test_tabular_last": test_tab_last,
     }
 
 
-if __name__ == '__main__':
-    import sys
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    print("Executing self-test for src.features...")
-    summary = run_fd001_pipeline(
-        raw_dir= str(project_root + "/data/raw"),
-        output_dir= str(project_root + "/data"),
-        sequence_length=OPTIMAL_WINDOW_SIZE,
-        max_rul=MAX_RUL_CLIP,
-        val_ratio=0.2,
-        random_state=42
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Prepare Features & Tensors for NASA C-MAPSS")
+    parser.add_argument("--dataset", type=str, default="FD001", choices=["FD001", "FD002", "FD003", "FD004", "ALL", "UNIFIED"])
+    parser.add_argument("--sequence_length", type=int, default=None)
+    parser.add_argument("--sensor_mode", type=str, default="all", choices=["all", "selected14"])
+    args = parser.parse_args()
+
+    prepare_and_cache_dataset(
+        subset=args.dataset,
+        sequence_length=args.sequence_length,
+        sensor_mode=args.sensor_mode,
     )
 
-    print("\nPipeline execution summary:")
-    for category, details in summary.items():
-        print(f"  {category}:")
-        if isinstance(details, dict):
-            for k, v in details.items():
-                print(f"    {k}: {v}")
-        else:
-            print(f"    {details}")
-
-    print("\nSelf-test src.features completed successfully.")

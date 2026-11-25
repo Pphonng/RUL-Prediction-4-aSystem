@@ -1,329 +1,428 @@
 """
-Preprocessing and Target Engineering Module for NASA C-MAPSS Turbofan Engine Dataset.
-
 This module provides data cleaning, target RUL labeling with piecewise linear clipping,
-uninformative sensor pruning, temporal signal smoothing (EMA/rolling), and an anti-leakage
-scaler wrapper tailored for industrial predictive maintenance pipelines.
+optional Operating Regime Normalization (K-Means), temporal signal smoothing (EMA),
+and an anti-leakage scaler wrapper tailored for industrial predictive maintenance pipelines.
 """
 
 from pathlib import Path
-from typing import List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 import joblib
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.preprocessing import MinMaxScaler, StandardScaler
 
-# 14 degradation-informative sensors selected from comprehensive auditing
-SELECTED_SENSORS: List[str] = [
-    's_2', 's_3', 's_4', 's_7', 's_8', 's_9',
-    's_11', 's_12', 's_13', 's_14', 's_15', 's_17', 's_20', 's_21'
-]
+from src.config import (
+    ALL_SENSORS_21,
+    INDEX_COLUMNS,
+    INTERIM_DATA_DIR,
+    MAX_RUL_CLIP,
+    SCALERS_DIR,
+    SELECTED_SENSORS_14,
+    SETTING_COLUMNS,
+)
+from src.data_loader import load_cmapss_data
+from src.regime_clustering import OperatingRegimeClusterer
+#==================================================================================================
+# THUẬT TOÁN DYNAMIC KNEE POINT (PHƯƠNG ÁN 2: SENSOR HEALTH INDEX & CUSUM CHANGEPOINT DETECTION)
+#==================================================================================================
 
-# 10 constant, quasi-constant, or zero-variance columns pruned
-DROP_COLUMNS: List[str] = [
-    'op_setting_1', 'op_setting_2', 'op_setting_3',
-    's_1', 's_5', 's_6', 's_10', 's_16', 's_18', 's_19'
-]
+def detect_sensor_knee_point(
+    engine_df: pd.DataFrame,
+    sensor_cols: Optional[List[str]] = None,
+    baseline_ratio: float = 0.20,
+    max_baseline_cycles: int = 25,
+    min_baseline_cycles: int = 10,
+    threshold_sigma: float = 2.0,
+    consecutive_cycles: int = 3,
+) -> int:
+    """
+    Xác định điểm gãy động t_knee (chu kỳ bắt đầu xuất hiện suy thoái cơ học vi mô)
+    của một động cơ dựa trên độ trôi dạt chỉ số sức khỏe tổng hợp (Composite Health Drift Index).
 
-# Standard piecewise linear RUL threshold according to Heimes (2008)
-MAX_RUL_CLIP: int = 125
+    Nguyên lý vật lý & Khoa học dữ liệu:
+      1. Khởi tạo Healthy Baseline từ N_0 chu kỳ đầu đời của động cơ.
+      2. Lọc bỏ các cảm biến hằng số (zero-variance / flat sensors, ví dụ std <= 1e-4).
+      3. Chuẩn hóa độ lệch tuyệt đối z-score theo từng kênh cảm biến hoạt động.
+      4. Tổng hợp thành chỉ số suy thoái trung bình Health Index (HI_t).
+      5. Áp dụng kiểm định vượt dải chuẩn liên tục (Persistent Threshold Exceedance):
+         Nếu HI_t > threshold_sigma liên tục trong `consecutive_cycles` chu kỳ,
+         thời điểm đầu tiên vượt ngưỡng được xác nhận là chu kỳ bắt đầu suy thoái (t_knee).
 
-# Optimal sliding window size ensuring no zero-padding on test engines (min test len = 31)
-OPTIMAL_WINDOW_SIZE: int = 30
+    Args:
+        engine_df: DataFrame của duy nhất 1 động cơ (sắp xếp theo 'time_cycles').
+        sensor_cols: Danh sách cột cảm biến để theo dõi độ trôi (mặc định: tất cả cột s_*).
+        baseline_ratio: Tỷ lệ chu kỳ đầu đời lành lặn (mặc định: 20%).
+        max_baseline_cycles: Số chu kỳ baseline tối đa (mặc định: 25).
+        min_baseline_cycles: Số chu kỳ baseline tối thiểu (mặc định: 10).
+        threshold_sigma: Ngưỡng trôi dạt z-score (mặc định: 2.0).
+        consecutive_cycles: Số chu kỳ liên tiếp vượt ngưỡng để chống nhiễu đơn lẻ (mặc định: 3).
+
+    Returns:
+        int: Chu kỳ bắt đầu suy thoái t_knee.
+    """
+    sensors = sensor_cols or [c for c in engine_df.columns if c.startswith("s_")]
+    if not sensors:
+        return int(len(engine_df) * 0.4)
+
+    arr = engine_df[sensors].values
+    n_cycles = len(arr)
+
+    # 1. Xác định độ dài giai đoạn Baseline lành lặn
+    base_len = min(max_baseline_cycles, max(min_baseline_cycles, int(n_cycles * baseline_ratio)))
+    if base_len >= n_cycles:
+        base_len = max(1, n_cycles // 2)
+
+    # 2. Lọc cảm biến có biến thiên (loại bỏ cảm biến phẳng có std ~ 0)
+    stds = np.std(arr, axis=0)
+    active_idx = np.where(stds > 1e-4)[0]
+    if len(active_idx) == 0:
+        return int(engine_df["time_cycles"].iloc[int(n_cycles * 0.4)])
+
+    base_data = arr[:base_len, active_idx]
+    mu = np.mean(base_data, axis=0)
+    sigma = np.std(base_data, axis=0) + 1e-4
+
+    # 3. Tính Composite Health Drift Index
+    z_scores = np.abs((arr[:, active_idx] - mu) / sigma)
+    health_drift = np.mean(z_scores, axis=1)
+
+    # 4. Kiểm tra điều kiện vượt ngưỡng liên tiếp k chu kỳ
+    for i in range(base_len, n_cycles - consecutive_cycles + 1):
+        if np.all(health_drift[i : i + consecutive_cycles] > threshold_sigma):
+            return int(engine_df["time_cycles"].iloc[i])
+
+    # Fallback an toàn nếu động cơ hao mòn cực kỳ đều đặn
+    return int(engine_df["time_cycles"].iloc[int(n_cycles * 0.4)])
 
 
 def clip_rul(
     series: Union[pd.Series, np.ndarray],
-    max_rul: int = MAX_RUL_CLIP
+    max_rul: Union[int, float, pd.Series, np.ndarray] = MAX_RUL_CLIP,
 ) -> Union[pd.Series, np.ndarray]:
     """
-    Apply piecewise linear clipping to remaining useful life (RUL) values.
-
-    In the early stages of equipment life, wear is negligible and degradation
-    has not yet manifested physically. Clipping upper RUL avoids forcing the
-    model to predict arbitrary healthy lifespans.
-
-    Args:
-        series: 1D Series or array of raw linear RUL values.
-        max_rul: Maximum threshold for piecewise clipping (default: 125).
-
-    Returns:
-        Union[pd.Series, np.ndarray]: Clipped RUL values with upper bound max_rul.
+    Kẹp nhãn RUL theo ngưỡng trần (hỗ trợ cả ngưỡng vô hướng cố định hoặc mảng/Series ngưỡng động).
     """
     if isinstance(series, pd.Series):
+        if isinstance(max_rul, pd.Series):
+            return np.minimum(series, max_rul)
         return series.clip(upper=max_rul)
+    if isinstance(max_rul, np.ndarray):
+        return np.minimum(series, max_rul)
     return np.clip(series, a_min=None, a_max=max_rul)
 
 
 def add_rul_labels(
     df: pd.DataFrame,
-    max_rul: Optional[int] = MAX_RUL_CLIP,
-    linear_col: str = 'RUL_linear',
-    piecewise_col: str = 'RUL_piecewise'
+    method: str = "sensor_cusum",
+    max_rul: int = MAX_RUL_CLIP,
+    min_clip: int = 90,
+    max_clip: int = 140,
+    sensor_cols: Optional[List[str]] = None,
+    threshold_sigma: float = 2.0,
+    consecutive_cycles: int = 3,
 ) -> pd.DataFrame:
     """
-    Compute and append ground-truth linear and piecewise clipped RUL targets
-    for run-to-failure operational time-series data.
-
-    RUL_linear is computed as max_cycle_of_unit - current_cycle.
-    RUL_piecewise is computed by clipping RUL_linear at max_rul.
+    Tính nhãn RUL Piecewise theo cơ chế Dynamic Knee Point (Phương án 2: Sensor CUSUM)
+    hoặc tương thích ngược với Static Clip.
 
     Args:
-        df: Input DataFrame containing 'unit_number' and 'time_cycles'.
-        max_rul: Upper clipping bound for piecewise linear RUL. If None,
-                 only linear RUL is generated.
-        linear_col: Column name for raw linear RUL target.
-        piecewise_col: Column name for piecewise clipped RUL target.
+        df: DataFrame chứa 'unit_number', 'time_cycles', và các cột cảm biến.
+        method:
+            - 'sensor_cusum' (Mặc định - Phương án 2): Clip động theo điểm gãy trôi dạt cảm biến.
+            - 'static': Clip cố định theo max_rul (125 chu kỳ).
+            - 'dynamic_ratio': Clip động theo tỷ lệ vòng đời (mặc định 60% T_max).
+        max_rul: Ngưỡng trần cố định khi dùng method='static' (mặc định: 125).
+        min_clip: Cận dưới an toàn của RUL_max động (mặc định: 90 chu kỳ).
+        max_clip: Cận trên an toàn của RUL_max động (mặc định: 140 chu kỳ).
+        sensor_cols: Danh sách cảm biến dùng để tính Health Index.
+        threshold_sigma: Ngưỡng trôi dạt z-score (mặc định: 2.0).
+        consecutive_cycles: Số chu kỳ liên tiếp vượt ngưỡng (mặc định: 3).
 
     Returns:
-        pd.DataFrame: New DataFrame copy with added RUL target columns.
+        pd.DataFrame: DataFrame kèm các cột 'RUL_linear', 'RUL_piecewise', và 't_knee'.
     """
     df_out = df.copy()
-    max_cycles = df_out.groupby('unit_number')['time_cycles'].transform('max')
-    df_out[linear_col] = max_cycles - df_out['time_cycles']
+    max_cycles = df_out.groupby("unit_number")["time_cycles"].transform("max")
+    df_out["RUL_linear"] = (max_cycles - df_out["time_cycles"]).astype(float)
 
-    if max_rul is not None:
-        df_out[piecewise_col] = clip_rul(df_out[linear_col], max_rul=max_rul)
+    method_clean = method.lower().strip()
+
+    if method_clean == "static":
+        df_out["RUL_piecewise"] = clip_rul(df_out["RUL_linear"], max_rul=max_rul)
+        df_out["t_knee"] = np.maximum(0, max_cycles - max_rul).astype(int)
+
+    elif method_clean == "dynamic_ratio":
+        # Tỷ lệ 60% vòng đời suy thoái
+        rul_max_dyn = (max_cycles * 0.60).round().clip(lower=min_clip, upper=max_clip)
+        df_out["RUL_piecewise"] = np.minimum(df_out["RUL_linear"].values, rul_max_dyn.values).astype(float)
+        df_out["t_knee"] = np.maximum(0, max_cycles - rul_max_dyn).astype(int)
+
+    elif method_clean in ("sensor_cusum", "dynamic", "cusum"):
+        rul_piecewise_chunks = []
+        t_knee_chunks = []
+
+        for unit_id, group in df_out.groupby("unit_number", sort=False):
+            t_knee = detect_sensor_knee_point(
+                group,
+                sensor_cols=sensor_cols,
+                threshold_sigma=threshold_sigma,
+                consecutive_cycles=consecutive_cycles,
+            )
+            t_max_unit = group["time_cycles"].max()
+            rul_max_unit = float(np.clip(t_max_unit - t_knee, min_clip, max_clip))
+
+            pw = np.minimum(group["RUL_linear"].values, rul_max_unit).astype(float)
+            rul_piecewise_chunks.append(pw)
+            t_knee_chunks.append(np.full(len(group), t_knee, dtype=int))
+
+        df_out["RUL_piecewise"] = np.concatenate(rul_piecewise_chunks)
+        df_out["t_knee"] = np.concatenate(t_knee_chunks)
+
+    else:
+        raise ValueError(
+            f"Unknown RUL clip method '{method}'. Choose from: 'sensor_cusum', 'static', 'dynamic_ratio'."
+        )
 
     return df_out
 
 
-def prune_uninformative_features(
-    df: pd.DataFrame,
-    drop_cols: Optional[List[str]] = None
-) -> pd.DataFrame:
-    """
-    Drop zero-variance sensors, quasi-constant channels, and invariant settings.
-
-    Args:
-        df: Input DataFrame.
-        drop_cols: List of column names to drop. Defaults to DROP_COLUMNS.
-
-    Returns:
-        pd.DataFrame: DataFrame copy with specified uninformative columns removed.
-    """
-    columns_to_drop = DROP_COLUMNS if drop_cols is None else drop_cols
-    existing_drops = [col for col in columns_to_drop if col in df.columns]
-    return df.drop(columns=existing_drops).copy()
-
-
+#==================================================================================================
+# Hàm làm mượt - EMA -> đã duyệt
 def smooth_sensor_signals(
     df: pd.DataFrame,
     sensor_cols: Optional[List[str]] = None,
-    method: str = 'ema',
+    method: str = "ema",
     alpha: float = 0.3,
-    window: int = 5
 ) -> pd.DataFrame:
     """
-    Apply temporal smoothing grouped strictly by unit_number to eliminate
-    high-frequency noise while preventing cross-engine data leakage.
-
     Args:
-        df: Input DataFrame containing 'unit_number' and sensor channels.
-        sensor_cols: List of sensor columns to smooth. Defaults to available
-                     columns in SELECTED_SENSORS.
-        method: Smoothing method, either 'ema' (Exponential Moving Average)
-                or 'rolling' (Rolling Mean).
-        alpha: Smoothing factor for EMA (0 < alpha <= 1). Default 0.3.
-        window: Window size for rolling mean. Default 5.
+        df: Input DataFrame containing 'unit_number' and sensor columns.
+        sensor_cols: List of sensor columns to smooth (defaults to all present sensors).
+        method: Smoothing method (default: 'ema').
+        alpha: Smoothing factor (0 < alpha <= 1). Smaller alpha yields smoother trajectories.
 
     Returns:
-        pd.DataFrame: DataFrame copy with smoothed sensor channels.
-
-    Raises:
-        ValueError: If method is not 'ema' or 'rolling'.
+        pd.DataFrame: Transformed copy of df with smoothed sensor columns.
     """
+    cols = sensor_cols or [c for c in df.columns if c.startswith("s_")]
     df_out = df.copy()
-    target_sensors = (
-        [c for c in SELECTED_SENSORS if c in df_out.columns]
-        if sensor_cols is None
-        else sensor_cols
-    )
 
-    if method.lower() == 'ema':
-        for col in target_sensors:
-            df_out[col] = (
-                df_out.groupby('unit_number')[col]
-                .transform(lambda x: x.ewm(alpha=alpha, adjust=False).mean())
-            )
-    elif method.lower() == 'rolling':
-        for col in target_sensors:
-            df_out[col] = (
-                df_out.groupby('unit_number')[col]
-                .transform(lambda x: x.rolling(window=window, min_periods=1).mean())
-            )
+    if method.lower() == "ema":
+        smoothed_sensors = (
+            df_out.groupby("unit_number")[cols]
+            .transform(lambda group: group.ewm(alpha=alpha, adjust=False).mean())
+        )
+        df_out[cols] = smoothed_sensors
+    elif method.lower() == "rolling":
+        smoothed_sensors = (
+            df_out.groupby("unit_number")[cols]
+            .transform(lambda group: group.rolling(window=5, min_periods=1).mean())
+        )
+        df_out[cols] = smoothed_sensors
     else:
-        raise ValueError(f"Unsupported smoothing method '{method}'. Choose 'ema' or 'rolling'.")
+        raise ValueError(f"Unsupported smoothing method: '{method}'. Choose 'ema' or 'rolling'.")
 
     return df_out
 
-
-class CMapssScaler(BaseEstimator, TransformerMixin):
+# Scaler
+class UnifiedScaler(BaseEstimator, TransformerMixin):
     """
-    Specialized Scaler Wrapper for C-MAPSS Time-Series Pipelines.
-
-    Guarantees strict compliance with the anti-data-leakage paradigm by fitting
-    exclusively on the training split, and applying transformations consistently
-    across validation and test sets. Preserves metadata columns (unit_number,
-    time_cycles, RUL labels) without corruption.
+    Anti-leakage scaler wrapper for NASA C-MAPSS.
+    
+    Guarantees strict separation of concerns: statistical distributions (min/max or mean/std)
+    are fitted exclusively on the training set, then applied consistently to Validation and Test splits.
     """
 
     def __init__(
         self,
-        scaler_type: str = 'minmax',
-        feature_range: Tuple[float, float] = (-1.0, 1.0)
+        scaler_type: str = "minmax",
+        feature_range: Tuple[float, float] = (0.0, 1.0),
     ) -> None:
         """
-        Initialize CMapssScaler.
-
-        Args:
-            scaler_type: Either 'minmax' or 'standard'.
-            feature_range: Desired range of transformed data if scaler_type is 'minmax'.
-                           Default is (-1.0, 1.0) as standard for hyperbolic tangent
-                           and LSTM/Transformer activations.
+            Variables:
+                self.scaler_type - tên loại scaler.
+                self.feature_range - tuple chứa khoảng đặc trưng.
+                self.sensor_cols - danh sách các cột sensor.
         """
-        self.scaler_type = scaler_type.lower()
-        self.feature_range = feature_range
-        self.feature_cols: Optional[List[str]] = None
+
+        self.scaler_type: str = scaler_type.lower()
+        self.feature_range: Tuple[float, float] = feature_range
+        self.sensor_cols: List[str] = []
+
+        if self.scaler_type == "minmax":
+            self.internal_scaler = MinMaxScaler(feature_range=self.feature_range)
+        elif self.scaler_type == "standard":
+            self.internal_scaler = StandardScaler()
+        else:
+            raise ValueError(f"Unknown scaler_type: '{scaler_type}'. Choose 'minmax' or 'standard'.")
+
         self.is_fitted: bool = False
 
-        if self.scaler_type == 'minmax':
-            self.scaler = MinMaxScaler(feature_range=feature_range)
-        elif self.scaler_type == 'standard':
-            self.scaler = StandardScaler()
-        else:
-            raise ValueError(
-                f"Unsupported scaler_type '{scaler_type}'. Choose 'minmax' or 'standard'."
-            )
-
+# Tạo bộ scaler cho tập dữ liệu đó.
     def fit(
         self,
         df: pd.DataFrame,
-        feature_cols: Optional[List[str]] = None
-    ) -> 'CMapssScaler':
+        sensor_cols: Optional[List[str]] = None,
+    ) -> "UnifiedScaler":
         """
-        Fit scaler parameters exclusively on the provided training DataFrame.
+        Fit scaler parameters exclusively on the provided training dataframe.
 
         Args:
             df: Training DataFrame.
-            feature_cols: Specific columns to scale. Defaults to available
-                          columns in SELECTED_SENSORS.
+            sensor_cols: Sensor column names to normalize.
 
         Returns:
-            CMapssScaler: Fitted scaler instance.
+            self: Fitted scaler instance.
         """
-        self.feature_cols = (
-            [c for c in SELECTED_SENSORS if c in df.columns]
-            if feature_cols is None
-            else feature_cols.copy()
-        )
-
-        self.scaler.fit(df[self.feature_cols].values)
+        self.sensor_cols = sensor_cols or [c for c in df.columns if c.startswith("s_")]
+        self.internal_scaler.fit(df[self.sensor_cols].values)
         self.is_fitted = True
         return self
 
+# Biến đổi data sau khi đã fit ra bộ scaler
     def transform(
         self,
         df: pd.DataFrame,
-        feature_cols: Optional[List[str]] = None
+        sensor_cols: Optional[List[str]] = None,
     ) -> pd.DataFrame:
         """
-        Transform features in DataFrame using parameters fitted on training data.
+        Transform sensor columns using pre-fitted parameters.
 
         Args:
-            df: DataFrame to transform (Train, Val, or Test).
-            feature_cols: Feature columns to transform. Must match fitted features.
+            df: Target DataFrame (Train, Val, or Test).
+            sensor_cols: Optional column list (must match fit cols).
 
         Returns:
-            pd.DataFrame: DataFrame copy with scaled features.
-
-        Raises:
-            RuntimeError: If transform is called before fit.
+            pd.DataFrame: Copy of df with normalized sensor columns.
         """
         if not self.is_fitted:
-            raise RuntimeError("CMapssScaler instance is not fitted yet. Call fit() first.")
+            raise RuntimeError("UnifiedScaler must be fitted before calling transform.")
 
-        cols_to_transform = self.feature_cols if feature_cols is None else feature_cols
+        cols = sensor_cols or self.sensor_cols
         df_out = df.copy()
-        scaled_values = self.scaler.transform(df_out[cols_to_transform].values)
-        df_out[cols_to_transform] = scaled_values
+        df_out[cols] = self.internal_scaler.transform(df_out[cols].values) # dòng này có ý nghĩa gì???
         return df_out
 
+# Tích hợp fit và transform trong một lần gọi
     def fit_transform(
         self,
         df: pd.DataFrame,
-        feature_cols: Optional[List[str]] = None
+        sensor_cols: Optional[List[str]] = None,
     ) -> pd.DataFrame:
-        """Fit and transform training DataFrame in one step."""
-        return self.fit(df, feature_cols=feature_cols).transform(df, feature_cols=feature_cols)
+        """Fit and transform in a single call."""
+        return self.fit(df, sensor_cols).transform(df, sensor_cols)
 
-    def inverse_transform(
-        self,
-        df: pd.DataFrame,
-        feature_cols: Optional[List[str]] = None
-    ) -> pd.DataFrame:
-        """
-        Revert scaled features back to original physical engineering units.
-
-        Args:
-            df: Scaled DataFrame.
-            feature_cols: Columns to invert.
-
-        Returns:
-            pd.DataFrame: DataFrame with inverted values.
-        """
-        if not self.is_fitted:
-            raise RuntimeError("CMapssScaler instance is not fitted yet.")
-
-        cols_to_invert = self.feature_cols if feature_cols is None else feature_cols
-        df_out = df.copy()
-        raw_values = self.scaler.inverse_transform(df_out[cols_to_invert].values)
-        df_out[cols_to_invert] = raw_values
-        return df_out
-
+# Lưu trọng số của bộ scaler.
     def save(self, filepath: Union[str, Path]) -> None:
-        """Serialize and save scaler state to disk via joblib."""
+        """Persist scaler weights to disk."""
         path = Path(filepath)
         path.parent.mkdir(parents=True, exist_ok=True)
         joblib.dump(self, path)
 
-    @classmethod
-    def load(cls, filepath: Union[str, Path]) -> 'CMapssScaler':
-        """Load serialized scaler instance from disk."""
-        path = Path(filepath)
-        if not path.is_file():
-            raise FileNotFoundError(f"Scaler file not found: {path}")
-        scaler = joblib.load(path)
-        if not isinstance(scaler, cls):
-            raise TypeError(f"Loaded object is of type {type(scaler)}, expected {cls}.")
-        return scaler
+    @classmethod # tại sao để "@classmethod ở đây?"
+    def load(cls, filepath: Union[str, Path]) -> "UnifiedScaler":
+        """Load fitted scaler weights from disk."""
+        return joblib.load(Path(filepath))
+
+    def show_internal_scaler(self):
+        print(f"Internal scaler có dạng như sau: {self.internal_scaler}")
+
+# Alias for backward compatibility
+CMapssScaler = UnifiedScaler    
 
 
-if __name__ == '__main__':
-    import sys
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+def preprocess_dataset(
+    subset: str = "FD001",
+    use_regime_clustering: bool = False,
+    sensor_cols: Optional[List[str]] = None,
+    max_rul: int = MAX_RUL_CLIP,
+    rul_clip_method: str = "static",
+    alpha: float = 0.3,
+    save_interim: bool = True,
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, UnifiedScaler, Optional[OperatingRegimeClusterer]]:
+    """
+    Workflow:
+      1. Nạp data.
+      2. (Optional) Gom cụm chế độ vận hành (K-Means, k=6).
+      3. Làm mượt nhiễu bằng EMA (default: alpha=0.3).
+      4. Thêm nhãn RUL theo Dynamic Knee Point (Phương án 2: Sensor CUSUM) hoặc Static.
+      5. Tạo bộ scaler cho tập Train, chuẩn hóa lại dữ liệu cho Train và Test.
+      6. Lưu dữ liệu đã chuẩn hóa dưới dạng ".parquet" và lưu bộ scaler dưới dạng ".joblib".
 
-    print("Executing self-test for src.preprocessing...")
-    from src.data_loader import load_cmapss_data
+    Returns:
+        Tuple of (train_clean, test_clean, test_rul_df, scaler, clusterer).
+    """
+    subset_upper = subset.upper()
+    print(f"\n[Preprocessing] Đang xử lí tập dữ liệu: {subset_upper}")
 
-    raw_train, raw_test, test_rul = load_cmapss_data('FD001', 'data/raw')
-    labeled_train = add_rul_labels(raw_train, max_rul=125)
-    assert 'RUL_linear' in labeled_train.columns and 'RUL_piecewise' in labeled_train.columns
-    print(f"RUL labeling verified. Max piecewise RUL: {labeled_train['RUL_piecewise'].max()}")
+    # tự động kích hoạt "regime clustering" cho multi-regime datasets nếu không được quy định
+    if subset_upper in ("FD002", "FD004", "ALL"):
+        use_regime_clustering = True
 
-    pruned_train = prune_uninformative_features(labeled_train)
-    assert all(col not in pruned_train.columns for col in DROP_COLUMNS)
-    assert all(col in pruned_train.columns for col in SELECTED_SENSORS)
-    print(f"Pruning verified. Columns remaining: {pruned_train.shape[1]} (expected 16: 2 index + 14 sensors + 2 targets)")
+    # 1. Nạp raw data
+    train_df, test_df, test_rul_df = load_cmapss_data(subset=subset_upper)
 
-    smoothed_train = smooth_sensor_signals(pruned_train, method='ema', alpha=0.3)
-    print("EMA smoothing verified successfully.")
+    # Xác định các sensors cần xử lí
+    cols = sensor_cols or [c for c in train_df.columns if c.startswith("s_")]
 
-    scaler = CMapssScaler(scaler_type='minmax', feature_range=(-1.0, 1.0))
-    scaled_train = scaler.fit_transform(smoothed_train)
-    min_val = scaled_train[SELECTED_SENSORS].min().min()
-    max_val = scaled_train[SELECTED_SENSORS].max().max()
-    print(f"Scaler verified. Scaled range: [{min_val:.4f}, {max_val:.4f}]")
+    # 2. Clustering chế độ vận hành (Khử nhiễu bước nhảy chế độ bay trước)
+    clusterer: Optional[OperatingRegimeClusterer] = None
+    if use_regime_clustering:
+        print(f"[Preprocessing] Applying Operating Regime Clustering (K-Means, k=6)...")
+        clusterer = OperatingRegimeClusterer()
+        train_df = clusterer.fit_transform(train_df, sensor_cols=cols)
+        test_df = clusterer.transform(test_df, sensor_cols=cols)
 
-    print("\nSelf-test src.preprocessing completed successfully.")
+    # 3. EMA Smoothing (Làm mượt tín hiệu chống nhiễu đơn lẻ)
+    print(f"[Preprocessing] Applying causal EMA smoothing (alpha={alpha})...")
+    train_df = smooth_sensor_signals(train_df, sensor_cols=cols, alpha=alpha)
+    test_df = smooth_sensor_signals(test_df, sensor_cols=cols, alpha=alpha)
+
+    # 4. Thêm nhãn RUL (sau khi cảm biến đã được khử nhiễu chế độ bay và làm mượt)
+    print(f"[Preprocessing] Generating RUL labels with Knee Point (method='{rul_clip_method}')...")
+    train_df = add_rul_labels(
+        train_df,
+        method=rul_clip_method,
+        max_rul=max_rul,
+        sensor_cols=cols,
+    )
+
+    # 5. Anti-leakage MinMax Scaling
+    print(f"[Preprocessing] Fitting UnifiedScaler (MinMax [0, 1]) on Train set...")
+    scaler = UnifiedScaler(scaler_type="minmax", feature_range=(0.0, 1.0))
+    train_df = scaler.fit_transform(train_df, sensor_cols=cols)
+    test_df = scaler.transform(test_df, sensor_cols=cols)
+
+    # 6. Persist interim cleaned data if requested
+    if save_interim:
+        interim_dir = INTERIM_DATA_DIR / subset_upper
+        interim_dir.mkdir(parents=True, exist_ok=True)
+        train_df.to_parquet(interim_dir / "train_clean.parquet", index=False)
+        test_df.to_parquet(interim_dir / "test_clean.parquet", index=False)
+        test_rul_df.to_parquet(interim_dir / "test_rul.parquet", index=False)
+
+        scaler_dir = SCALERS_DIR / subset_upper
+        scaler_dir.mkdir(parents=True, exist_ok=True)
+        scaler.save(scaler_dir / f"unified_scaler_{subset_upper}.joblib")
+        if clusterer is not None:
+            clusterer.save(scaler_dir / f"regime_clusterer_{subset_upper}.joblib")
+        print(f"[Preprocessing] Artifacts cached in {interim_dir} and {scaler_dir}")
+
+    return train_df, test_df, test_rul_df, scaler, clusterer
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Preprocess NASA C-MAPSS Datasets")
+    parser.add_argument("--dataset", type=str, default="FD001", choices=["FD001", "FD002", "FD003", "FD004", "ALL"])
+    parser.add_argument("--use_regime_clustering", action="store_true", help="Force enable K-Means regime normalization")
+    args = parser.parse_args()
+
+    tr, te, rul, sc, cl = preprocess_dataset(
+        subset=args.dataset,
+        use_regime_clustering=args.use_regime_clustering,
+    )
+    print(f"[Done] Train shape: {tr.shape}, Test shape: {te.shape}, Test RUL count: {len(rul)}")
+
