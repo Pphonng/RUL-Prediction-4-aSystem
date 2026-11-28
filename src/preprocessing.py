@@ -20,6 +20,8 @@ from src.config import (
     SCALERS_DIR,
     SELECTED_SENSORS_14,
     SETTING_COLUMNS,
+    SINGLE_REGIME_SUBSETS,
+    VARIANCE_THRESHOLD_DEFAULT,
 )
 from src.data_loader import load_cmapss_data
 from src.regime_clustering import OperatingRegimeClusterer
@@ -254,8 +256,10 @@ class UnifiedScaler(BaseEstimator, TransformerMixin):
             self.internal_scaler = MinMaxScaler(feature_range=self.feature_range)
         elif self.scaler_type == "standard":
             self.internal_scaler = StandardScaler()
+        elif self.scaler_type == "none":
+            self.internal_scaler = None
         else:
-            raise ValueError(f"Unknown scaler_type: '{scaler_type}'. Choose 'minmax' or 'standard'.")
+            raise ValueError(f"Unknown scaler_type: '{scaler_type}'. Choose 'minmax', 'standard', or 'none'.")
 
         self.is_fitted: bool = False
 
@@ -276,7 +280,8 @@ class UnifiedScaler(BaseEstimator, TransformerMixin):
             self: Fitted scaler instance.
         """
         self.sensor_cols = sensor_cols or [c for c in df.columns if c.startswith("s_")]
-        self.internal_scaler.fit(df[self.sensor_cols].values)
+        if self.internal_scaler is not None:
+            self.internal_scaler.fit(df[self.sensor_cols].values)
         self.is_fitted = True
         return self
 
@@ -301,7 +306,8 @@ class UnifiedScaler(BaseEstimator, TransformerMixin):
 
         cols = sensor_cols or self.sensor_cols
         df_out = df.copy()
-        df_out[cols] = self.internal_scaler.transform(df_out[cols].values) # dòng này có ý nghĩa gì???
+        if self.internal_scaler is not None:
+            df_out[cols] = self.internal_scaler.transform(df_out[cols].values) # dòng này có ý nghĩa gì???
         return df_out
 
 # Tích hợp fit và transform trong một lần gọi
@@ -332,6 +338,23 @@ class UnifiedScaler(BaseEstimator, TransformerMixin):
 CMapssScaler = UnifiedScaler    
 
 
+def filter_low_variance_sensors(
+    train_df: pd.DataFrame,
+    sensor_cols: List[str],
+    threshold: float = VARIANCE_THRESHOLD_DEFAULT,
+) -> List[str]:
+    """
+    Lọc bỏ các cảm biến hằng số / gần như hằng số (var < threshold)
+    chỉ dựa trên tập Train để chống rò rỉ dữ liệu.
+    """
+    variances = train_df[sensor_cols].var(ddof=0)
+    kept_cols = [c for c in sensor_cols if float(variances.get(c, 0.0)) >= threshold]
+    dropped_cols = [c for c in sensor_cols if c not in kept_cols]
+    if dropped_cols:
+        print(f"[Preprocessing] Pruned {len(dropped_cols)} constant/low-variance sensors (var < {threshold}): {dropped_cols}")
+    return kept_cols if kept_cols else sensor_cols
+
+
 def preprocess_dataset(
     subset: str = "FD001",
     use_regime_clustering: bool = False,
@@ -340,15 +363,21 @@ def preprocess_dataset(
     rul_clip_method: str = "static",
     alpha: float = 0.3,
     save_interim: bool = True,
+    apply_variance_filter: bool = True,
+    variance_threshold: float = VARIANCE_THRESHOLD_DEFAULT,
+    ema_only_single_regime: bool = True,
+    regime_mode: str = "replace",
+    scaler_type: str = "standard",
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, UnifiedScaler, Optional[OperatingRegimeClusterer]]:
     """
     Workflow:
       1. Nạp data.
-      2. (Optional) Gom cụm chế độ vận hành (K-Means, k=6).
-      3. Làm mượt nhiễu bằng EMA (default: alpha=0.3).
-      4. Thêm nhãn RUL theo Dynamic Knee Point (Phương án 2: Sensor CUSUM) hoặc Static.
-      5. Tạo bộ scaler cho tập Train, chuẩn hóa lại dữ liệu cho Train và Test.
-      6. Lưu dữ liệu đã chuẩn hóa dưới dạng ".parquet" và lưu bộ scaler dưới dạng ".joblib".
+      2. Lọc cảm biến hằng số (var < 1e-6) trên tập Train.
+      3. (Optional) Gom cụm chế độ vận hành (K-Means, k=6) -> z-score cụm (replace hoặc both).
+      4. Làm mượt nhiễu bằng EMA (alpha=0.3), mặc định chỉ bật cho tập đơn chế độ (FD001, FD003).
+      5. Thêm nhãn RUL theo cơ chế Static Clip (125) hoặc Dynamic Knee Point.
+      6. Chuẩn hóa chống rò rỉ (tránh Double Scaling sau K-Means z-score).
+      7. Lưu dữ liệu đã chuẩn hóa dưới dạng ".parquet" và lưu bộ scaler dưới dạng ".joblib".
 
     Returns:
         Tuple of (train_clean, test_clean, test_rul_df, scaler, clusterer).
@@ -364,20 +393,35 @@ def preprocess_dataset(
     train_df, test_df, test_rul_df = load_cmapss_data(subset=subset_upper)
 
     # Xác định các sensors cần xử lí
-    cols = sensor_cols or [c for c in train_df.columns if c.startswith("s_")]
+    # [DEPRECATED/REPLACED - P0: Thêm bước lọc cảm biến có phương sai < 1e-6]
+    # cols = sensor_cols or [c for c in train_df.columns if c.startswith("s_")]
+    raw_cols = sensor_cols or [c for c in train_df.columns if c.startswith("s_")]
+    if apply_variance_filter and subset_upper != "ALL":
+        cols = filter_low_variance_sensors(train_df, raw_cols, threshold=variance_threshold)
+    else:
+        cols = raw_cols
 
     # 2. Clustering chế độ vận hành (Khử nhiễu bước nhảy chế độ bay trước)
     clusterer: Optional[OperatingRegimeClusterer] = None
-    if use_regime_clustering:
-        print(f"[Preprocessing] Applying Operating Regime Clustering (K-Means, k=6)...")
+    keep_raw = (regime_mode.lower() == "both")
+    if use_regime_clustering and regime_mode.lower() != "off":
+        print(f"[Preprocessing] Applying Operating Regime Clustering (K-Means, k=6, mode='{regime_mode}')...")
         clusterer = OperatingRegimeClusterer()
-        train_df = clusterer.fit_transform(train_df, sensor_cols=cols)
-        test_df = clusterer.transform(test_df, sensor_cols=cols)
+        train_df = clusterer.fit_transform(train_df, sensor_cols=cols, keep_raw=keep_raw)
+        test_df = clusterer.transform(test_df, sensor_cols=cols, keep_raw=keep_raw)
 
-    # 3. EMA Smoothing (Làm mượt tín hiệu chống nhiễu đơn lẻ)
-    print(f"[Preprocessing] Applying causal EMA smoothing (alpha={alpha})...")
-    train_df = smooth_sensor_signals(train_df, sensor_cols=cols, alpha=alpha)
-    test_df = smooth_sensor_signals(test_df, sensor_cols=cols, alpha=alpha)
+    # 3. EMA Smoothing (Chỉ áp dụng cho tập đơn chế độ khi ema_only_single_regime=True để tránh nhòe chuyển cụm)
+    # [DEPRECATED/REPLACED - P0: Trước đây chạy EMA mù cho cả FD002/FD004/ALL]
+    # print(f"[Preprocessing] Applying causal EMA smoothing (alpha={alpha})...")
+    # train_df = smooth_sensor_signals(train_df, sensor_cols=cols, alpha=alpha)
+    # test_df = smooth_sensor_signals(test_df, sensor_cols=cols, alpha=alpha)
+    should_apply_ema = (not ema_only_single_regime) or (subset_upper in SINGLE_REGIME_SUBSETS)
+    if should_apply_ema:
+        print(f"[Preprocessing] Applying causal EMA smoothing (alpha={alpha})...")
+        train_df = smooth_sensor_signals(train_df, sensor_cols=cols, alpha=alpha)
+        test_df = smooth_sensor_signals(test_df, sensor_cols=cols, alpha=alpha)
+    else:
+        print(f"[Preprocessing] Skipping EMA smoothing for multi-regime dataset '{subset_upper}' (prevents cross-regime smearing).")
 
     # 4. Thêm nhãn RUL (sau khi cảm biến đã được khử nhiễu chế độ bay và làm mượt)
     print(f"[Preprocessing] Generating RUL labels with Knee Point (method='{rul_clip_method}')...")
@@ -388,11 +432,21 @@ def preprocess_dataset(
         sensor_cols=cols,
     )
 
-    # 5. Anti-leakage MinMax Scaling
-    print(f"[Preprocessing] Fitting UnifiedScaler (MinMax [0, 1]) on Train set...")
-    scaler = UnifiedScaler(scaler_type="minmax", feature_range=(0.0, 1.0))
-    train_df = scaler.fit_transform(train_df, sensor_cols=cols)
-    test_df = scaler.transform(test_df, sensor_cols=cols)
+    # 5. Anti-leakage Scaling (Tránh Double Scaling: không chạy MinMax đè lên sau Cluster Z-Score)
+    # [DEPRECATED/REPLACED - P0: MinMaxScaler đè lên z-score cụm làm bẹp dải suy thoái]
+    # print(f"[Preprocessing] Fitting UnifiedScaler (MinMax [0, 1]) on Train set...")
+    # scaler = UnifiedScaler(scaler_type="minmax", feature_range=(0.0, 1.0))
+    # train_df = scaler.fit_transform(train_df, sensor_cols=cols)
+    # test_df = scaler.transform(test_df, sensor_cols=cols)
+    if use_regime_clustering and regime_mode.lower() == "replace":
+        print("[Preprocessing] Skipping secondary scaling (Cluster Z-Score already standardized per regime).")
+        scaler = UnifiedScaler(scaler_type="none")
+        scaler.fit(train_df, sensor_cols=cols)
+    else:
+        print(f"[Preprocessing] Fitting UnifiedScaler ({scaler_type.upper()}) on Train set...")
+        scaler = UnifiedScaler(scaler_type=scaler_type)
+        train_df = scaler.fit_transform(train_df, sensor_cols=cols)
+        test_df = scaler.transform(test_df, sensor_cols=cols)
 
     # 6. Persist interim cleaned data if requested
     if save_interim:

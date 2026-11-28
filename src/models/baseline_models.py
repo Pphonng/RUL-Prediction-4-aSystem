@@ -15,6 +15,8 @@ import numpy as np
 import pandas as pd
 from sklearn.linear_model import Ridge
 from sklearn.ensemble import RandomForestRegressor
+from sklearn.pipeline import Pipeline, make_pipeline
+from sklearn.preprocessing import StandardScaler
 import xgboost as xgb
 import lightgbm as lgb
 
@@ -74,6 +76,12 @@ class BaseTabularModel(ABC):
 
     @property
     def feature_importances_(self) -> Optional[np.ndarray]:
+        if isinstance(self.model, Pipeline):
+            last_step = list(self.model.named_steps.values())[-1]
+            if hasattr(last_step, "coef_"):
+                return np.abs(last_step.coef_)
+            if hasattr(last_step, "feature_importances_"):
+                return last_step.feature_importances_
         if hasattr(self.model, "feature_importances_"):
             return self.model.feature_importances_
         if hasattr(self.model, "coef_"):
@@ -83,17 +91,22 @@ class BaseTabularModel(ABC):
 # Đã duyệt
 class RidgeBaseline(BaseTabularModel):
     """
-    Ridge (L2 regularized linear regression) baseline.
+    Ridge (L2 regularized linear regression) baseline wrapped with StandardScaler.
     
     Args:
-        1. alpha: float = 1.0 (quá nhỏ) -> IMPORTANT - càng lớn thì điểm phạt rmse càng nặng
+        1. alpha: float = 1.0 -> IMPORTANT - càng lớn thì điểm phạt rmse càng nặng
         2. random_state: int = 42
         3. **kwargs: dict
     """
 
     def __init__(self, alpha: float = 1.0, random_state: int = 42, **kwargs):
         super().__init__(model_name="Ridge")
-        self.model = Ridge(alpha=alpha, random_state=random_state, **kwargs)
+        # [DEPRECATED/REPLACED - P0: Bọc StandardScaler trước Ridge để chuẩn hóa các cột diff/std/mean]
+        # self.model = Ridge(alpha=alpha, random_state=random_state, **kwargs)
+        self.model = make_pipeline(
+            StandardScaler(),
+            Ridge(alpha=alpha, random_state=random_state, **kwargs),
+        )
 
 # Đã duyệt
 class RandomForestBaseline(BaseTabularModel):
@@ -161,10 +174,12 @@ class XGBoostBaseline(BaseTabularModel):
         reg_lambda: float = 2.0,
         random_state: int = 42,
         n_jobs: int = -1,
+        early_stopping_rounds: Optional[int] = None,
         **kwargs
     ):
         super().__init__(model_name="XGBoost")
-        self.model = xgb.XGBRegressor(
+        self.early_stopping_rounds = early_stopping_rounds
+        xgb_kwargs: Dict[str, Any] = dict(
             n_estimators=n_estimators,
             learning_rate=learning_rate,
             max_depth=max_depth,
@@ -177,6 +192,33 @@ class XGBoostBaseline(BaseTabularModel):
             tree_method="hist",
             **kwargs
         )
+        if early_stopping_rounds is not None:
+            xgb_kwargs["early_stopping_rounds"] = early_stopping_rounds
+        self.model = xgb.XGBRegressor(**xgb_kwargs)
+
+    def fit(
+        self,
+        X: Union[np.ndarray, pd.DataFrame],
+        y: Union[np.ndarray, pd.Series],
+        eval_set: Optional[List[Tuple[Any, Any]]] = None,
+        verbose: bool = False,
+    ) -> "XGBoostBaseline":
+        if isinstance(X, pd.DataFrame):
+            self.feature_names = list(X.columns)
+            X_arr = X.values
+        else:
+            X_arr = np.asarray(X)
+        y_arr = np.asarray(y).ravel()
+
+        if eval_set is not None and self.early_stopping_rounds is not None:
+            eval_arrs = [
+                (ex.values if isinstance(ex, pd.DataFrame) else np.asarray(ex), np.asarray(ey).ravel())
+                for ex, ey in eval_set
+            ]
+            self.model.fit(X_arr, y_arr, eval_set=eval_arrs, verbose=verbose)
+        else:
+            self.model.fit(X_arr, y_arr)
+        return self
 
 # Đã duyệt
 class LightGBMBaseline(BaseTabularModel):

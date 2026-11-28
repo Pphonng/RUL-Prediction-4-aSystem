@@ -14,11 +14,13 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from sklearn.model_selection import KFold
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from src.config import (
+    DEFAULT_ENSEMBLE_SEEDS,
     DEFAULT_SAFETY_MARGIN,
     EXPERIMENTS_DIR,
     FIGURES_DIR,
@@ -85,40 +87,69 @@ def ensure_processed_data_exists(
     sequence_length: Optional[int] = None,
     use_regime_clustering: bool = False,
 ) -> Path:
-    """Check if processed arrays exist for the dataset, otherwise compute them on-the-fly."""
+    """Check if processed arrays exist (and match expected W + lengths) for the dataset, otherwise compute them."""
     dataset_upper = dataset.upper()
+    if dataset_upper == "UNIFIED":
+        dataset_upper = "ALL"
     processed_dir = PROCESSED_DATA_DIR / dataset_upper
 
     required_files = [
         processed_dir / "X_train.npy",
         processed_dir / "y_train.npy",
+        processed_dir / "lengths_train.npy",
         processed_dir / "X_val.npy",
         processed_dir / "y_val.npy",
+        processed_dir / "lengths_val.npy",
         processed_dir / "X_test_last.npy",
         processed_dir / "y_test_last.npy",
+        processed_dir / "lengths_test_last.npy",
         processed_dir / "train_tabular.parquet",
         processed_dir / "val_tabular.parquet",
         processed_dir / "test_tabular_last.parquet",
     ]
 
+    expected_w = sequence_length or WINDOW_SIZES.get(dataset_upper, 50)
+    stale_cache = False
+    if (processed_dir / "X_train.npy").exists():
+        try:
+            cached_w = np.load(processed_dir / "X_train.npy", mmap_mode="r").shape[1]
+            if cached_w != expected_w:
+                stale_cache = True
+                print(f"[Data Check] Cached W={cached_w} != expected W={expected_w}. Re-extracting...")
+        except Exception:
+            stale_cache = True
+
     missing = [f for f in required_files if not f.exists()]
-    if missing:
-        print(f"[Data Check] Processed artifacts missing for {dataset_upper}. Extracting now...")
+    if missing or stale_cache:
+        print(f"[Data Check] Processed artifacts missing or outdated for {dataset_upper}. Extracting now...")
         prepare_and_cache_dataset(
             subset=dataset_upper,
-            sequence_length=sequence_length,
+            sequence_length=expected_w,
             use_regime_clustering=use_regime_clustering,
         )
 
     return processed_dir
 
-# Đã duyệt
+
+def _build_pseudo_test_rows(df: pd.DataFrame, seed: int = 17) -> pd.DataFrame:
+    """Cắt ngẫu nhiên mỗi động cơ tại t ~ Uniform{1, ..., L-1} để mô phỏng tập Test NASA (P3)."""
+    rng = np.random.RandomState(seed)
+    cut_rows = []
+    for _, grp in df.groupby("unit_number", sort=False):
+        L = len(grp)
+        cut_idx = int(rng.randint(1, L)) if L > 1 else 0
+        cut_rows.append(grp.iloc[cut_idx : cut_idx + 1])
+    return pd.concat(cut_rows, ignore_index=True)
+
+
+# Đã duyệt (P3: Hỗ trợ Early Stopping cho XGBoost + 5-Fold Pseudo-Test CV -> Refit 100% Train)
 def train_tabular_pipeline(
     dataset: str,
     model_name: str,
     save_dir: Path,
     safety_bias: float = DEFAULT_SAFETY_MARGIN,
     seed: int = 42,
+    cv_refit: bool = False,
     **model_kwargs,
 ) -> Dict[str, Any]:
     """Train and evaluate tabular machine learning baseline model."""
@@ -133,22 +164,97 @@ def train_tabular_pipeline(
     val_df = pd.read_parquet(processed_dir / "val_tabular.parquet")
     test_df = pd.read_parquet(processed_dir / "test_tabular_last.parquet")
 
-    X_train, y_train, X_val, y_val, X_test, y_test = prepare_tabular_data(
-        train_df=train_df, val_df=val_df, test_df=test_df
-    )
-
-    print(f"Features: {X_train.shape[1]} columns | Train: {len(X_train)} | Val: {len(X_val)} | Test: {len(X_test)}")
-
-    model = get_baseline_model(model_name, **model_kwargs)
+    is_xgb = model_name.strip().lower().replace("-", "_") in ("xgboost", "xgb")
     start_t = time.time()
-    model.fit(X_train, y_train)
-    fit_duration = time.time() - start_t
-    print(f"Model fitted in {fit_duration:.2f} seconds.")
 
-    # Validation prediction
-    y_val_pred = model.predict(X_val)
-    val_rmse = np.sqrt(np.mean((y_val_pred - y_val) ** 2))
-    print(f"Validation RMSE: {val_rmse:.2f} cycles")
+    if cv_refit:
+        full_df = pd.concat([train_df, val_df], ignore_index=True)
+        unique_units = full_df["unit_number"].unique()
+        kf = KFold(n_splits=5, shuffle=True, random_state=17)
+        pseudo_rmses: List[float] = []
+        best_iters: List[int] = []
+
+        print(f"[CV + Refit] Running 5-Fold Engine CV with Pseudo-Test cuts on {len(unique_units)} engines...")
+        for fold_idx, (tr_u_idx, va_u_idx) in enumerate(kf.split(unique_units)):
+            tr_units = set(unique_units[tr_u_idx])
+            va_units = set(unique_units[va_u_idx])
+
+            fold_tr_df = full_df[full_df["unit_number"].isin(tr_units)].reset_index(drop=True)
+            fold_va_pseudo = _build_pseudo_test_rows(
+                full_df[full_df["unit_number"].isin(va_units)], seed=17 + fold_idx
+            )
+
+            fold_kwargs = dict(model_kwargs)
+            if is_xgb and "early_stopping_rounds" not in fold_kwargs:
+                # Inner 20% holdout from fold fit engines for XGBoost early stopping
+                rng_inner = np.random.RandomState(17 + fold_idx)
+                tr_arr = np.array(sorted(tr_units))
+                perm = rng_inner.permutation(tr_arr)
+                in_val_cnt = max(1, int(0.2 * len(tr_arr)))
+                in_val_units = set(perm[:in_val_cnt])
+                in_fit_df = fold_tr_df[~fold_tr_df["unit_number"].isin(in_val_units)].reset_index(drop=True)
+                in_val_df = _build_pseudo_test_rows(
+                    fold_tr_df[fold_tr_df["unit_number"].isin(in_val_units)], seed=100 + fold_idx
+                )
+                fold_kwargs.setdefault("n_estimators", 1500)
+                fold_kwargs["early_stopping_rounds"] = 50
+                X_f, y_f, X_iv, y_iv, X_ps, y_ps = prepare_tabular_data(in_fit_df, in_val_df, fold_va_pseudo)
+                fold_model = get_baseline_model(model_name, **fold_kwargs)
+                fold_model.fit(X_f, y_f, eval_set=[(X_iv, y_iv)])
+                best_n = getattr(fold_model.model, "best_iteration", fold_kwargs["n_estimators"] - 1) + 1
+                best_iters.append(int(best_n))
+            else:
+                X_f, y_f, _, _, X_ps, y_ps = prepare_tabular_data(fold_tr_df, fold_va_pseudo, fold_va_pseudo)
+                fold_model = get_baseline_model(model_name, **fold_kwargs)
+                fold_model.fit(X_f, y_f)
+
+            ps_pred = fold_model.predict(X_ps)
+            ps_rmse = float(np.sqrt(np.mean((ps_pred - y_ps) ** 2)))
+            pseudo_rmses.append(ps_rmse)
+
+        val_rmse = float(np.mean(pseudo_rmses))
+        print(f"[CV + Refit] 5-Fold Pseudo-Test RMSE: {val_rmse:.2f} ± {np.std(pseudo_rmses):.2f} cycles")
+
+        refit_kwargs = dict(model_kwargs)
+        if best_iters:
+            median_trees = int(np.median(best_iters))
+            refit_kwargs["n_estimators"] = median_trees
+            refit_kwargs.pop("early_stopping_rounds", None)
+            print(f"[CV + Refit] Refitting {model_name.upper()} on 100% Train ({len(full_df)} rows) with median n_estimators={median_trees}...")
+        else:
+            print(f"[CV + Refit] Refitting {model_name.upper()} on 100% Train ({len(full_df)} rows)...")
+
+        X_full, y_full, _, _, X_test, y_test = prepare_tabular_data(full_df, val_df, test_df)
+        print(f"Features: {X_full.shape[1]} columns | Full Train: {len(X_full)} | Test: {len(X_test)}")
+        model = get_baseline_model(model_name, **refit_kwargs)
+        model.fit(X_full, y_full)
+        fit_duration = time.time() - start_t
+        print(f"Model fitted in {fit_duration:.2f} seconds.")
+    else:
+        X_train, y_train, X_val, y_val, X_test, y_test = prepare_tabular_data(
+            train_df=train_df, val_df=val_df, test_df=test_df
+        )
+
+        print(f"Features: {X_train.shape[1]} columns | Train: {len(X_train)} | Val: {len(X_val)} | Test: {len(X_test)}")
+
+        # [DEPRECATED/REPLACED - P3: Hỗ trợ early stopping trên val khi chạy XGBoost chuẩn]
+        # model = get_baseline_model(model_name, **model_kwargs)
+        # start_t = time.time()
+        # model.fit(X_train, y_train)
+        fit_kwargs = dict(model_kwargs)
+        if is_xgb and fit_kwargs.get("early_stopping_rounds") is not None:
+            model = get_baseline_model(model_name, **fit_kwargs)
+            model.fit(X_train, y_train, eval_set=[(X_val, y_val)])
+        else:
+            model = get_baseline_model(model_name, **fit_kwargs)
+            model.fit(X_train, y_train)
+        fit_duration = time.time() - start_t
+        print(f"Model fitted in {fit_duration:.2f} seconds.")
+
+        # Validation prediction
+        y_val_pred = model.predict(X_val)
+        val_rmse = float(np.sqrt(np.mean((y_val_pred - y_val) ** 2)))
+        print(f"Validation RMSE: {val_rmse:.2f} cycles")
 
     # Test prediction with safety margin
     y_test_pred_raw = model.predict(X_test)
@@ -240,27 +346,194 @@ def plot_learning_curve(
     return curve_path
 
 
-# Đã duyệt -> Training -> tự động lưu checkpoint -> tự động vẽ và lưu learning curve -> 
+def _build_criterion(loss_type: str, alpha_late: float) -> nn.Module:
+    lt = loss_type.lower().strip()
+    if lt in ("mse", "l2"):
+        return nn.MSELoss()
+    if lt in ("asym", "asymmetric"):
+        return AsymmetricSmoothL1Loss(alpha_late=alpha_late, beta=1.0)
+    return nn.SmoothL1Loss(beta=1.0)
+
+
+def _train_deep_single_run(
+    X_tr: np.ndarray,
+    y_tr: np.ndarray,
+    len_tr: np.ndarray,
+    X_va: Optional[np.ndarray],
+    y_va: Optional[np.ndarray],
+    len_va: Optional[np.ndarray],
+    model_name: str,
+    seq_len: int,
+    num_features: int,
+    device: torch.device,
+    epochs: int,
+    batch_size: int,
+    lr: float,
+    patience: int,
+    seed: int,
+    loss_type: str,
+    alpha_late: float,
+    normalize_target: bool,
+    warmup_steps: int,
+    weight_decay: float,
+    fixed_epochs: Optional[int] = None,
+    **model_kwargs,
+) -> Tuple[nn.Module, List[float], List[float], int, float, float, float]:
+    """Huấn luyện 1 lượt mô hình PyTorch (hỗ trợ Target Z-Score, Warmup LR và Lengths Masking)."""
+    set_seed(seed)
+
+    # P2: Target Z-Score Normalization học trên tập Train
+    if normalize_target:
+        y_mean = float(np.mean(y_tr))
+        y_std = float(max(np.std(y_tr), 1e-6))
+        y_tr_target = ((y_tr - y_mean) / y_std).astype(np.float32)
+        y_va_target = ((y_va - y_mean) / y_std).astype(np.float32) if y_va is not None else None
+    else:
+        y_mean = 0.0
+        y_std = 1.0
+        y_tr_target = y_tr.astype(np.float32)
+        y_va_target = y_va.astype(np.float32) if y_va is not None else None
+
+    train_ds = TensorDataset(
+        torch.from_numpy(X_tr).to(device),
+        torch.from_numpy(len_tr).to(device),
+        torch.from_numpy(y_tr_target).to(device),
+    )
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=0)
+
+    val_loader = None
+    if X_va is not None and y_va_target is not None and len_va is not None:
+        val_ds = TensorDataset(
+            torch.from_numpy(X_va).to(device),
+            torch.from_numpy(len_va).to(device),
+            torch.from_numpy(y_va_target).to(device),
+        )
+        val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=0)
+
+    model = get_deep_model(
+        model_name,
+        sequence_length=seq_len,
+        num_features=num_features,
+        **model_kwargs,
+    )
+    model.to(device)
+    show_nums_of_params(model)
+
+    criterion = _build_criterion(loss_type, alpha_late)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+
+    # P2: Linear Warmup scheduler theo bước batch + ReduceLROnPlateau theo epoch
+    warmup_scheduler = None
+    if warmup_steps > 0:
+        warmup_scheduler = torch.optim.lr_scheduler.LambdaLR(
+            optimizer,
+            lr_lambda=lambda step: min(1.0, float(step + 1) / float(warmup_steps)),
+        )
+    plateau_scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode="min", factor=0.5, patience=5, min_lr=1e-6
+    )
+
+    early_stopping = EarlyStopping(patience=patience)
+    max_ep = fixed_epochs if fixed_epochs is not None else epochs
+    train_losses, val_losses = [], []
+    global_step = 0
+
+    for epoch in range(1, max_ep + 1):
+        model.train()
+        running_train_loss = 0.0
+        total_train_samples = 0
+        for batch_x, batch_len, batch_y in train_loader:
+            optimizer.zero_grad()
+            preds = model(batch_x, lengths=batch_len).view(-1)
+            batch_y = batch_y.view(-1)
+            loss = criterion(preds, batch_y)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+
+            if warmup_scheduler is not None and global_step < warmup_steps:
+                warmup_scheduler.step()
+            global_step += 1
+
+            bs = batch_x.size(0)
+            running_train_loss += loss.item() * bs
+            total_train_samples += bs
+
+        epoch_train_loss = float(running_train_loss / max(1, total_train_samples))
+        train_losses.append(epoch_train_loss)
+
+        epoch_val_loss = epoch_train_loss
+        if val_loader is not None:
+            model.eval()
+            running_val_loss = 0.0
+            total_val_samples = 0
+            with torch.no_grad():
+                for batch_x, batch_len, batch_y in val_loader:
+                    preds = model(batch_x, lengths=batch_len).view(-1)
+                    batch_y = batch_y.view(-1)
+                    loss = criterion(preds, batch_y)
+                    bs = batch_x.size(0)
+                    running_val_loss += loss.item() * bs
+                    total_val_samples += bs
+            epoch_val_loss = float(running_val_loss / max(1, total_val_samples))
+            val_losses.append(epoch_val_loss)
+            if global_step >= warmup_steps:
+                plateau_scheduler.step(epoch_val_loss)
+
+        current_lr = optimizer.param_groups[0]["lr"]
+        if epoch % 5 == 0 or epoch == 1 or epoch == max_ep:
+            print(
+                f"  [Seed {seed}] Epoch [{epoch:02d}/{max_ep:02d}] - "
+                f"Train Loss: {epoch_train_loss:.4f} | "
+                f"Val Loss: {epoch_val_loss:.4f} | LR: {current_lr:.6f}"
+            )
+
+        if fixed_epochs is None and val_loader is not None:
+            if early_stopping.step(epoch_val_loss, model, epoch):
+                print(
+                    f"[EarlyStopping] Seed {seed} stopped at epoch {epoch}. "
+                    f"Best Val Loss: {early_stopping.best_loss:.4f} at epoch {early_stopping.best_epoch}"
+                )
+                break
+
+    if fixed_epochs is None and val_loader is not None:
+        early_stopping.restore(model)
+        best_ep = early_stopping.best_epoch
+        best_vl = early_stopping.best_loss
+    else:
+        best_ep = max_ep
+        best_vl = train_losses[-1]
+
+    model.eval()
+    return model, train_losses, val_losses, best_ep, best_vl, y_mean, y_std
+
+
+# Đã duyệt -> Training -> tự động lưu checkpoint -> tự động vẽ và lưu learning curve ->
 def train_deep_pipeline(
     dataset: str,
     model_name: str,
     save_dir: Path,
     epochs: int = 40,
-    batch_size: int = 64,
-    lr: float = 0.001,
+    batch_size: int = 128,
+    lr: float = 1.2e-4,
     patience: int = 12,
     seed: int = 42,
+    seeds: Optional[List[int]] = None,
     device_arg: Optional[str] = None,
-    loss_type: str = "asymmetric",
+    loss_type: str = "mse",
     alpha_late: float = 2.0,
     safety_bias: float = DEFAULT_SAFETY_MARGIN,
     sequence_length: Optional[int] = None,
     use_regime_clustering: bool = False,
+    normalize_target: bool = True,
+    warmup_steps: int = 200,
+    weight_decay: float = 1e-4,
+    cv_refit: bool = False,
     **model_kwargs,
 ) -> Dict[str, Any]:
-    """Train and evaluate PyTorch deep learning sequence model."""
-    # 1. Cố định random seed để kết quả khởi tạo và chia batch có thể tái lập 100%
-    set_seed(seed)
+    """Train and evaluate PyTorch deep learning sequence model (P1-P3 enhanced)."""
+    seed_list = seeds if (seeds and len(seeds) > 0) else [seed]
+    set_seed(seed_list[0])
 
     dataset_upper = dataset.upper()
     print(f"\n=======================================================")
@@ -276,165 +549,202 @@ def train_deep_pipeline(
         use_regime_clustering=use_regime_clustering,
     )
 
-    print("Loading 3D window tensors from cache...")
+    print("Loading 3D window tensors & lengths from cache...")
     X_train_np = np.load(processed_dir / "X_train.npy").astype(np.float32)
     y_train_np = np.load(processed_dir / "y_train.npy").astype(np.float32)
+    len_train_np = np.load(processed_dir / "lengths_train.npy").astype(np.int64)
     X_val_np = np.load(processed_dir / "X_val.npy").astype(np.float32)
     y_val_np = np.load(processed_dir / "y_val.npy").astype(np.float32)
+    len_val_np = np.load(processed_dir / "lengths_val.npy").astype(np.int64)
     X_test_np = np.load(processed_dir / "X_test_last.npy").astype(np.float32)
     y_test_np = np.load(processed_dir / "y_test_last.npy").astype(np.float32)
+    len_test_np = np.load(processed_dir / "lengths_test_last.npy").astype(np.int64)
 
     seq_len = X_train_np.shape[1]
     num_features = X_train_np.shape[2]
-    print(f"  - X_train: {X_train_np.shape}, y_train: {y_train_np.shape}")
-    print(f"  - X_val:   {X_val_np.shape}, y_val:   {y_val_np.shape}")
-    print(f"  - X_test:  {X_test_np.shape}, y_test:  {y_test_np.shape}")
+    print(f"  - X_train: {X_train_np.shape}, y_train: {y_train_np.shape}, lengths: {len_train_np.shape}")
+    print(f"  - X_val:   {X_val_np.shape}, y_val:   {y_val_np.shape}, lengths: {len_val_np.shape}")
+    print(f"  - X_test:  {X_test_np.shape}, y_test:  {y_test_np.shape}, lengths: {len_test_np.shape}")
+    print(f"  - Config: loss={loss_type}, normalize_target={normalize_target}, warmup_steps={warmup_steps}, seeds={seed_list}, cv_refit={cv_refit}")
 
-    # 5. Preload tensors onto target device for maximum throughput (Dataset ~vài chục MB)
-    # Lưu ý: Giữ num_workers=0 (mặc định) vì tensor đã nằm trên GPU, tránh lỗi CUDA context khi multiprocessing.
-    train_ds = TensorDataset(torch.from_numpy(X_train_np).to(device), torch.from_numpy(y_train_np).to(device))
-    val_ds = TensorDataset(torch.from_numpy(X_val_np).to(device), torch.from_numpy(y_val_np).to(device))
-    test_ds = TensorDataset(torch.from_numpy(X_test_np).to(device), torch.from_numpy(y_test_np).to(device))
+    # [DEPRECATED/REPLACED - P1/P2/P3: Khối training đơn seed cũ không có lengths/target-zscore/warmup/ensemble]
+    # train_ds = TensorDataset(torch.from_numpy(X_train_np).to(device), torch.from_numpy(y_train_np).to(device))
+    # val_ds = TensorDataset(torch.from_numpy(X_val_np).to(device), torch.from_numpy(y_val_np).to(device))
+    # test_ds = TensorDataset(torch.from_numpy(X_test_np).to(device), torch.from_numpy(y_test_np).to(device))
+    # ...
+    # optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-5)
 
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=0)
-    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=0)
+    test_ds = TensorDataset(
+        torch.from_numpy(X_test_np).to(device),
+        torch.from_numpy(len_test_np).to(device),
+        torch.from_numpy(y_test_np).to(device),
+    )
     test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False, num_workers=0)
 
-    model = get_deep_model(
-        model_name,
-        sequence_length=seq_len,
-        num_features=num_features,
-        **model_kwargs,
-    )
-    model.to(device)
-    n_params = count_parameters(model)
-    show_nums_of_params(model)
+    # P3: Tùy chọn 5-Fold Pseudo-Test CV -> lấy median best_epoch -> Refit 100% Train
+    fixed_refit_epochs: Optional[int] = None
+    X_fit_np, y_fit_np, len_fit_np = X_train_np, y_train_np, len_train_np
+    X_es_np: Optional[np.ndarray] = X_val_np
+    y_es_np: Optional[np.ndarray] = y_val_np
+    len_es_np: Optional[np.ndarray] = len_val_np
 
-    if loss_type.lower() in ("asym", "asymmetric"):
-        criterion = AsymmetricSmoothL1Loss(alpha_late=alpha_late, beta=1.0)
-        print(f"Criterion: AsymmetricSmoothL1Loss (alpha_late={alpha_late}, beta=1.0)")
-    else:
-        criterion = nn.SmoothL1Loss(beta=1.0)
-        print("Criterion: Standard SmoothL1Loss (beta=1.0)")
+    if cv_refit:
+        from src.config import INTERIM_DATA_DIR
+        from src.features import create_sliding_windows_3d
+        interim_path = INTERIM_DATA_DIR / ("ALL" if dataset_upper == "UNIFIED" else dataset_upper) / "train_clean.parquet"
+        if interim_path.exists():
+            clean_df = pd.read_parquet(interim_path)
+            rz_cols = [c for c in clean_df.columns if c.endswith("_rz")]
+            seq_cols = rz_cols if rz_cols else [c for c in clean_df.columns if c.startswith("s_")]
+            seq_cols = seq_cols[:num_features]
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-5)
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode="min", factor=0.5, patience=5, min_lr=1e-6
-    )
-    early_stopping = EarlyStopping(patience=patience)
+            unique_units = clean_df["unit_number"].unique()
+            kf = KFold(n_splits=5, shuffle=True, random_state=17)
+            fold_best_epochs: List[int] = []
+            fold_pseudo_rmses: List[float] = []
+            print(f"[CV + Refit] Running 5-Fold Pseudo-Test CV on {len(unique_units)} engines...")
 
-    train_losses, val_losses = [], []
-    start_time = time.time()
+            for f_idx, (tr_u_idx, va_u_idx) in enumerate(kf.split(unique_units)):
+                tr_units = sorted(unique_units[tr_u_idx])
+                va_units = set(unique_units[va_u_idx])
 
-    print(f"\nStarting training loop (Max {epochs} epochs, EarlyStopping patience={patience})...")
-    for epoch in range(1, epochs + 1):
-        model.train()
-        running_train_loss = 0.0
-        total_train_samples = 0
-        for batch_x, batch_y in train_loader:
-            optimizer.zero_grad()
-            # 3. Phòng ngừa bẫy shape (B, 1) vs (B,) gây lỗi broadcasting sai lệch gradient
-            preds = model(batch_x).view(-1)
-            batch_y = batch_y.view(-1)
-            loss = criterion(preds, batch_y)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            optimizer.step()
+                # Inner 20% holdout cho early stopping trong mỗi fold
+                rng_in = np.random.RandomState(17 + f_idx)
+                perm = rng_in.permutation(tr_units)
+                in_cnt = max(1, int(0.2 * len(perm)))
+                in_val_set = set(perm[:in_cnt])
+                in_fit_set = set(perm[in_cnt:])
 
-            # 2. Tính epoch loss chính xác theo trọng số số mẫu của từng batch
-            batch_size_actual = batch_x.size(0)
-            running_train_loss += loss.item() * batch_size_actual
-            total_train_samples += batch_size_actual
+                df_in_fit = clean_df[clean_df["unit_number"].isin(in_fit_set)]
+                df_in_val = clean_df[clean_df["unit_number"].isin(in_val_set)]
+                df_pseudo = _build_pseudo_test_rows(clean_df[clean_df["unit_number"].isin(va_units)], seed=17 + f_idx)
 
-        epoch_train_loss = float(running_train_loss / total_train_samples)
-        train_losses.append(epoch_train_loss)
+                X_f, y_f, l_f = create_sliding_windows_3d(df_in_fit, seq_len, seq_cols, return_lengths=True)
+                X_iv, y_iv, l_iv = create_sliding_windows_3d(df_in_val, seq_len, seq_cols, return_lengths=True)
 
-        # Validation
-        model.eval()
-        running_val_loss = 0.0
-        total_val_samples = 0
-        with torch.no_grad():
-            for batch_x, batch_y in val_loader:
-                preds = model(batch_x).view(-1)
-                batch_y = batch_y.view(-1)
-                loss = criterion(preds, batch_y)
+                # Pseudo-test tensors tại điểm cắt ngẫu nhiên
+                df_va_full = clean_df[clean_df["unit_number"].isin(va_units)]
+                rng_ps = np.random.RandomState(17 + f_idx)
+                ps_x_list, ps_y_list, ps_l_list = [], [], []
+                for _, grp in df_va_full.groupby("unit_number", sort=False):
+                    vals = grp[seq_cols].values.astype(np.float32)
+                    targs = grp["RUL_piecewise"].values.astype(np.float32)
+                    L = len(vals)
+                    cut = int(rng_ps.randint(1, L)) if L > 1 else 0
+                    hist = vals[max(0, cut + 1 - seq_len) : cut + 1]
+                    win = np.zeros((seq_len, len(seq_cols)), dtype=np.float32)
+                    win[: len(hist), :] = hist
+                    ps_x_list.append(win)
+                    ps_l_list.append(len(hist))
+                    ps_y_list.append(targs[cut])
+                X_ps = np.asarray(ps_x_list, dtype=np.float32)
+                y_ps = np.asarray(ps_y_list, dtype=np.float32)
+                l_ps = np.asarray(ps_l_list, dtype=np.int64)
 
-                batch_size_actual = batch_x.size(0)
-                running_val_loss += loss.item() * batch_size_actual
-                total_val_samples += batch_size_actual
+                f_model, _, _, f_best_ep, _, f_ym, f_ys = _train_deep_single_run(
+                    X_f, y_f, l_f, X_iv, y_iv, l_iv,
+                    model_name=model_name, seq_len=seq_len, num_features=num_features,
+                    device=device, epochs=epochs, batch_size=batch_size, lr=lr, patience=patience,
+                    seed=seed_list[0] + f_idx, loss_type=loss_type, alpha_late=alpha_late,
+                    normalize_target=normalize_target, warmup_steps=warmup_steps, weight_decay=weight_decay,
+                    **model_kwargs,
+                )
+                fold_best_epochs.append(f_best_ep)
+                with torch.no_grad():
+                    ps_pred_norm = f_model(torch.from_numpy(X_ps).to(device), lengths=torch.from_numpy(l_ps).to(device)).view(-1).cpu().numpy()
+                ps_pred = ps_pred_norm * f_ys + f_ym
+                fold_pseudo_rmses.append(float(np.sqrt(np.mean((ps_pred - y_ps) ** 2))))
 
-        epoch_val_loss = float(running_val_loss / total_val_samples)
-        val_losses.append(epoch_val_loss)
-        scheduler.step(epoch_val_loss)
-
-        current_lr = optimizer.param_groups[0]["lr"]
-        if epoch % 5 == 0 or epoch == 1:
+            fixed_refit_epochs = int(np.median(fold_best_epochs))
             print(
-                f"  Epoch [{epoch:02d}/{epochs:02d}] - "
-                f"Train Loss: {epoch_train_loss:.4f} | "
-                f"Val Loss: {epoch_val_loss:.4f} | "
-                f"LR: {current_lr:.6f}"
+                f"[CV + Refit] 5-Fold Pseudo-Test RMSE: {np.mean(fold_pseudo_rmses):.2f} ± {np.std(fold_pseudo_rmses):.2f} | "
+                f"Median best_epoch={fixed_refit_epochs}"
             )
+            X_fit_np = np.concatenate([X_train_np, X_val_np], axis=0)
+            y_fit_np = np.concatenate([y_train_np, y_val_np], axis=0)
+            len_fit_np = np.concatenate([len_train_np, len_val_np], axis=0)
+            X_es_np, y_es_np, len_es_np = None, None, None
+        else:
+            print(f"[Warning] Interim clean parquet not found at {interim_path}; falling back to standard Train/Val split.")
 
-        if early_stopping.step(epoch_val_loss, model, epoch):
-            print(f"[EarlyStopping] Stopped at epoch {epoch}. Best Val Loss: {early_stopping.best_loss:.4f} at epoch {early_stopping.best_epoch}")
-            break
+    model_save_dir = save_dir / dataset_upper
+    seed_test_preds: List[np.ndarray] = []
+    last_model: Optional[nn.Module] = None
+    last_train_losses: List[float] = []
+    last_val_losses: List[float] = []
+    last_best_ep = 0
+
+    start_time = time.time()
+    for s_id in seed_list:
+        print(f"\n--- Running Training for Seed {s_id} ---")
+        trained_model, tr_losses, va_losses, best_ep, best_vl, y_mean, y_std = _train_deep_single_run(
+            X_fit_np, y_fit_np, len_fit_np, X_es_np, y_es_np, len_es_np,
+            model_name=model_name, seq_len=seq_len, num_features=num_features,
+            device=device, epochs=epochs, batch_size=batch_size, lr=lr, patience=patience,
+            seed=s_id, loss_type=loss_type, alpha_late=alpha_late,
+            normalize_target=normalize_target, warmup_steps=warmup_steps, weight_decay=weight_decay,
+            fixed_epochs=fixed_refit_epochs, **model_kwargs,
+        )
+
+        ckpt_suffix = f"_seed{s_id}_best.pth" if len(seed_list) > 1 else "_best.pth"
+        best_ckpt_path = model_save_dir / f"{model_name.lower()}{ckpt_suffix}"
+        save_deep_model(
+            model=trained_model,
+            filepath=best_ckpt_path,
+            model_name=model_name,
+            metadata={
+                "dataset": dataset_upper,
+                "seed": s_id,
+                "best_epoch": best_ep,
+                "best_val_loss": best_vl,
+                "y_mean": y_mean,
+                "y_std": y_std,
+                "normalize_target": normalize_target,
+                "model_kwargs": model_kwargs,
+            },
+        )
+
+        preds_list = []
+        with torch.no_grad():
+            for batch_x, batch_len, _ in test_loader:
+                p_norm = trained_model(batch_x, lengths=batch_len).view(-1)
+                p_raw = p_norm * y_std + y_mean
+                preds_list.append(p_raw.cpu().numpy())
+        seed_test_preds.append(np.concatenate(preds_list).ravel())
+
+        last_model = trained_model
+        last_train_losses = tr_losses
+        last_val_losses = va_losses if va_losses else tr_losses
+        last_best_ep = best_ep
 
     total_train_time = time.time() - start_time
-    print(f"Training completed in {total_train_time:.2f} seconds.")
+    print(f"\nAll seeds completed in {total_train_time:.2f} seconds.")
 
-    # Restore best checkpoint weights
-    early_stopping.restore(model)
-    model.eval()
-
-    # Save model checkpoint using modularized save_deep_model
-    model_save_dir = save_dir / dataset_upper
-    best_ckpt_path = model_save_dir / f"{model_name.lower()}_best.pth"
-    save_deep_model(
-        model=model,
-        filepath=best_ckpt_path,
-        model_name=model_name,
-        metadata={
-            "dataset": dataset_upper,
-            "best_epoch": early_stopping.best_epoch,
-            "best_val_loss": early_stopping.best_loss,
-            "train_duration_sec": total_train_time,
-            "model_kwargs": model_kwargs,
-        },
-    )
-
-    # Plot & save learning curve using modularized function
     plot_learning_curve(
-        train_losses=train_losses,
-        val_losses=val_losses,
-        best_epoch=early_stopping.best_epoch,
+        train_losses=last_train_losses,
+        val_losses=last_val_losses,
+        best_epoch=last_best_ep,
         model_name=model_name,
         dataset=dataset_upper,
         save_dir=FIGURES_DIR / dataset_upper,
     )
 
-    # Test evaluation with safety margin
-    test_preds_list = []
-    with torch.no_grad():
-        for batch_x, _ in test_loader:
-            preds = model(batch_x).view(-1)
-            test_preds_list.append(preds.cpu().numpy())
-
-    raw_test_preds = np.concatenate(test_preds_list).ravel()
+    # P3: Ensemble trung bình dự đoán qua tất cả các seed
+    raw_test_preds = np.mean(seed_test_preds, axis=0)
     safe_test_preds = np.clip(raw_test_preds - safety_bias, 0.0, 125.0)
 
-    # Test evaluation with safety margin
+    eval_name = f"{model_name}_ens{len(seed_list)}" if len(seed_list) > 1 else model_name
     report = evaluate_and_report(
         y_true=y_test_np,
         y_pred=safe_test_preds,
-        model_name=model_name,
+        model_name=eval_name,
         dataset=dataset_upper,
         output_dir=model_save_dir,
         make_plots=True,
     )
 
-    log_to_leaderboard(LEADERBOARD_PATH, model_name=model_name, metrics=report, dataset=dataset_upper)
-    report["model"] = model
+    log_to_leaderboard(LEADERBOARD_PATH, model_name=eval_name, metrics=report, dataset=dataset_upper)
+    report["model"] = last_model
     return report
 
 
@@ -727,16 +1037,26 @@ def main() -> None:
     parser.add_argument("--dataset", type=str, default="FD001", choices=["FD001", "FD002", "FD003", "FD004", "ALL"])
     parser.add_argument("--model", type=str, default="cnn_lstm", help="Model: xgboost, ridge, random_forest, cnn_lstm, lstm, cnn1d, transformer")
     parser.add_argument("--epochs", type=int, default=40)
-    parser.add_argument("--batch_size", type=int, default=64)
-    parser.add_argument("--lr", type=float, default=0.001)
+    # [DEPRECATED/REPLACED - P2: Tăng batch_size mặc định lên 128 và hạ lr mặc định về 1.2e-4 phù hợp Transformer Warmup]
+    # parser.add_argument("--batch_size", type=int, default=64)
+    # parser.add_argument("--lr", type=float, default=0.001)
+    parser.add_argument("--batch_size", type=int, default=128)
+    parser.add_argument("--lr", type=float, default=1.2e-4)
     parser.add_argument("--patience", type=int, default=12)
     parser.add_argument("--sequence_length", type=int, default=None)
     parser.add_argument("--safety_margin", type=float, default=DEFAULT_SAFETY_MARGIN)
     parser.add_argument("--use_regime_clustering", action="store_true")
     parser.add_argument("--device", type=str, default=None, choices=["cuda", "cpu"], help="Hardware device (cuda/cpu)")
-    parser.add_argument("--loss_type", type=str, default="asymmetric", choices=["asymmetric", "asym", "smooth_l1", "standard"])
+    # [DEPRECATED/REPLACED - P0: Mặc định dùng 'mse' trên nhãn z-score cho benchmark; truyền 'asymmetric' khi tối ưu an toàn]
+    # parser.add_argument("--loss_type", type=str, default="asymmetric", choices=["asymmetric", "asym", "smooth_l1", "standard"])
+    parser.add_argument("--loss_type", type=str, default="mse", choices=["mse", "asymmetric", "asym", "smooth_l1", "standard"])
     parser.add_argument("--alpha_late", type=float, default=2.0, help="Late penalty factor for Asymmetric loss")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--seeds", type=str, default=None, help="Danh sách seed ensemble phân tách bởi dấu phẩy, vd: 17,42,1337,2024,31337")
+    parser.add_argument("--warmup_steps", type=int, default=200, help="Số bước Linear Warmup cho AdamW (P2)")
+    parser.add_argument("--weight_decay", type=float, default=1e-4, help="Hệ số Weight Decay cho AdamW (P2)")
+    parser.add_argument("--no_normalize_target", action="store_true", help="Tắt chuẩn hóa z-score cho nhãn RUL khi train DL")
+    parser.add_argument("--cv_refit", action="store_true", help="Bật 5-Fold Pseudo-Test CV -> Refit 100% Train (P3)")
     parser.add_argument(
         "--view_args",
         nargs="?",
@@ -798,6 +1118,10 @@ def main() -> None:
     elif model_clean.endswith("model") and model_clean != "model":
         model_clean = model_clean[:-5]
 
+    parsed_seeds: Optional[List[int]] = None
+    if args.seeds:
+        parsed_seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
+
     if model_clean in tabular_models:
         train_tabular_pipeline(
             dataset=args.dataset,
@@ -805,6 +1129,7 @@ def main() -> None:
             save_dir=MODELS_DIR,
             safety_bias=args.safety_margin,
             seed=args.seed,
+            cv_refit=args.cv_refit,
             **model_kwargs,
         )
     elif model_clean in deep_models:
@@ -817,12 +1142,17 @@ def main() -> None:
             lr=args.lr,
             patience=args.patience,
             seed=args.seed,
+            seeds=parsed_seeds,
             device_arg=args.device,
             loss_type=args.loss_type,
             alpha_late=args.alpha_late,
             safety_bias=args.safety_margin,
             sequence_length=args.sequence_length,
             use_regime_clustering=args.use_regime_clustering,
+            normalize_target=not args.no_normalize_target,
+            warmup_steps=args.warmup_steps,
+            weight_decay=args.weight_decay,
+            cv_refit=args.cv_refit,
             **model_kwargs,
         )
     else:

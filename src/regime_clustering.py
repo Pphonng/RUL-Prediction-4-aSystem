@@ -117,6 +117,7 @@ class OperatingRegimeClusterer:
         df: pd.DataFrame,
         sensor_cols: Optional[List[str]] = None,
         eps: float = 1e-8,
+        keep_raw: bool = False,
     ) -> pd.DataFrame:
         """
         Normalize sensor signals regime-wise using pre-learned cluster statistics.
@@ -125,6 +126,8 @@ class OperatingRegimeClusterer:
             df: Input dataframe (Train, Val, or Test).
             sensor_cols: Specific sensor columns to transform (defaults to fitted sensors).
             eps: Small epsilon to prevent division by zero.
+            keep_raw: If True, keep original sensor columns and write normalized values
+                      to '<col>_rz' columns (regime_mode='both'). If False, replace in-place.
 
         Returns:
             pd.DataFrame: Transformed copy of df with normalized sensor columns
@@ -136,23 +139,43 @@ class OperatingRegimeClusterer:
         cols_to_transform = sensor_cols or self.sensor_cols
         df_out = df.copy()
 
-        # Cast sensor columns to float to avoid pandas 2.x LossySetitemError
-        df_out[cols_to_transform] = df_out[cols_to_transform].astype(float)
-
         # Assign cluster ids
         clusters = self.predict_cluster(df_out)
         df_out["regime_cluster"] = clusters
+
+        # [DEPRECATED/REPLACED - P3: Thay thế bằng logic hỗ trợ cả chế độ replace lẫn both (_rz)]
+        # # Cast sensor columns to float to avoid pandas 2.x LossySetitemError
+        # df_out[cols_to_transform] = df_out[cols_to_transform].astype(float)
+        #
+        # # Apply regime-wise z-score normalization
+        # for c in range(self.n_clusters):
+        #     idx = df_out["regime_cluster"] == c
+        #     if not idx.any():
+        #         continue
+        #     mean_vals = self.regime_stats[c]["mean"][cols_to_transform]
+        #     std_vals = self.regime_stats[c]["std"][cols_to_transform]
+        #
+        #     df_out.loc[idx, cols_to_transform] = (
+        #         df_out.loc[idx, cols_to_transform] - mean_vals
+        #     ) / (std_vals + eps)
+
+        target_cols = [f"{col}_rz" for col in cols_to_transform] if keep_raw else cols_to_transform
+        if keep_raw:
+            for src_col, dst_col in zip(cols_to_transform, target_cols):
+                df_out[dst_col] = df_out[src_col].astype(float)
+        else:
+            df_out[target_cols] = df_out[cols_to_transform].astype(float)
 
         # Apply regime-wise z-score normalization
         for c in range(self.n_clusters):
             idx = df_out["regime_cluster"] == c
             if not idx.any():
                 continue
-            mean_vals = self.regime_stats[c]["mean"][cols_to_transform]
-            std_vals = self.regime_stats[c]["std"][cols_to_transform]
+            mean_vals = self.regime_stats[c]["mean"][cols_to_transform].values
+            std_vals = self.regime_stats[c]["std"][cols_to_transform].values
 
-            df_out.loc[idx, cols_to_transform] = (
-                df_out.loc[idx, cols_to_transform] - mean_vals
+            df_out.loc[idx, target_cols] = (
+                df_out.loc[idx, cols_to_transform].values - mean_vals
             ) / (std_vals + eps)
         return df_out
 
@@ -160,9 +183,10 @@ class OperatingRegimeClusterer:
         self,
         df: pd.DataFrame,
         sensor_cols: Optional[List[str]] = None,
+        keep_raw: bool = False,
     ) -> pd.DataFrame:
         """Convenience method to fit and transform training data."""
-        return self.fit(df, sensor_cols).transform(df, sensor_cols)
+        return self.fit(df, sensor_cols).transform(df, sensor_cols, keep_raw=keep_raw)
 
     def save(self, file_path: Union[str, Path]) -> None:
         """Save fitted clusterer to disk using joblib."""

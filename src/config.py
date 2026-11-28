@@ -27,14 +27,28 @@ COLUMN_NAMES: List[str] = INDEX_COLUMNS + SETTING_COLUMNS + SENSOR_COLUMNS
 # Kỹ thuật gán nhãn RUL -> Gắn điểm knee cố định.
 MAX_RUL_CLIP: int = 125
 
-# Kích cỡ cửa sổ trượt chuẩn cho mỗi "DATASET" 
+# Kích cỡ cửa sổ trượt chuẩn cho mỗi "DATASET"
+# [DEPRECATED/REPLACED - P1: Chuyển sang W=50 đồng nhất nhờ cơ chế right-padding + masking]
+# WINDOW_SIZES: Dict[str, int] = {
+#     "FD001": 30,
+#     "FD002": 20,
+#     "FD003": 30,
+#     "FD004": 15,
+#     "ALL": 15,
+# }
 WINDOW_SIZES: Dict[str, int] = {
-    "FD001": 30,
-    "FD002": 20,
-    "FD003": 30,
-    "FD004": 15,
-    "ALL": 15,
+    "FD001": 50,
+    "FD002": 50,
+    "FD003": 50,
+    "FD004": 50,
+    "ALL": 50,
 }
+
+# Các tham số chuẩn hóa & trích xuất đặc trưng nâng cao (Fine-tuning P0-P3)
+VARIANCE_THRESHOLD_DEFAULT: float = 1e-6
+MULTI_SCALE_WINDOWS: Tuple[int, ...] = (10, 20, 30)
+SINGLE_REGIME_SUBSETS: Tuple[str, ...] = ("FD001", "FD003")
+DEFAULT_ENSEMBLE_SEEDS: Tuple[int, ...] = (17, 42, 1337, 2024, 31337)
 
 # 14 Common degradation-informative sensors (legacy baseline on sea-level)
 SELECTED_SENSORS_14: List[str] = [
@@ -53,7 +67,9 @@ REGIME_CLUSTERS_DEFAULT: int = 6
 REGIME_RANDOM_STATE: int = 42
 
 # Safety buffer margin for aviation risk control (in cycles)
-DEFAULT_SAFETY_MARGIN: float = 2.5
+# [DEPRECATED/REPLACED - P0: Đặt 0.0 cho chế độ Benchmark chuẩn RMSE; truyền --safety_margin 2.5 khi cần chế độ vận hành an toàn]
+# DEFAULT_SAFETY_MARGIN: float = 2.5
+DEFAULT_SAFETY_MARGIN: float = 0.0
 
 
 def ensure_directories() -> None:

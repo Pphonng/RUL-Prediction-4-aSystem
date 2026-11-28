@@ -98,7 +98,7 @@ class CNN1DModel(nn.Module):
             nn.Linear(64, 1),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, lengths: Optional[torch.Tensor] = None) -> torch.Tensor:
         # Expected input: (Batch, Seq_Len, Features)
         if x.dim() == 3 and x.size(-1) == self.num_features:
             x_conv = x.transpose(1, 2)  # (Batch, Features, Seq_Len)
@@ -106,7 +106,15 @@ class CNN1DModel(nn.Module):
             x_conv = x
 
         features = self.conv_net(x_conv)
-        pooled = self.global_pool(features).squeeze(-1)
+        # [DEPRECATED/REPLACED - P1: Bổ sung masked average pooling khi có lengths để bỏ qua phần đệm phải]
+        # pooled = self.global_pool(features).squeeze(-1)
+        if lengths is not None:
+            seq_len = features.size(2)
+            idx = torch.arange(seq_len, device=features.device).unsqueeze(0)
+            valid_mask = (idx < lengths.unsqueeze(1)).unsqueeze(1).float()
+            pooled = (features * valid_mask).sum(dim=2) / valid_mask.sum(dim=2).clamp(min=1.0)
+        else:
+            pooled = self.global_pool(features).squeeze(-1)
         out = self.head(pooled).squeeze(-1)
         return out
 
@@ -159,13 +167,27 @@ class LSTMModel(nn.Module):
             nn.Linear(32, 1),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, lengths: Optional[torch.Tensor] = None) -> torch.Tensor:
         # Expected input: (Batch, Seq_Len, Features)
         if x.dim() == 3 and x.size(1) == self.num_features and x.size(2) != self.num_features:
             x = x.transpose(1, 2)
 
-        lstm_out, _ = self.lstm(x)
-        last_step = lstm_out[:, -1, :]
+        # [DEPRECATED/REPLACED - P1: Sử dụng pack_padded_sequence khi có lengths để không đọc các bước đệm phải]
+        # lstm_out, _ = self.lstm(x)
+        # last_step = lstm_out[:, -1, :]
+        if lengths is not None:
+            lengths_clamped = lengths.clamp(min=1, max=x.size(1)).cpu()
+            packed = nn.utils.rnn.pack_padded_sequence(
+                x, lengths_clamped, batch_first=True, enforce_sorted=False
+            )
+            _, (h_n, _) = self.lstm(packed)
+            if self.bidirectional:
+                last_step = torch.cat((h_n[-2], h_n[-1]), dim=-1)
+            else:
+                last_step = h_n[-1]
+        else:
+            lstm_out, _ = self.lstm(x)
+            last_step = lstm_out[:, -1, :]
         out = self.head(last_step).squeeze(-1)
         return out
 
@@ -261,7 +283,7 @@ class CNNLSTMModel(nn.Module):
             nn.Linear(32, 1),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, lengths: Optional[torch.Tensor] = None) -> torch.Tensor:
         # Expected input: (Batch, Seq_Len, Features)
         if x.dim() == 3 and x.size(-1) == self.num_features:
             x_conv = x.transpose(1, 2)  # (Batch, Features, Seq_Len)
@@ -271,8 +293,19 @@ class CNNLSTMModel(nn.Module):
         conv_out = self.conv_front(x_conv)   # (Batch, 64, Seq_Len)
         conv_out = conv_out.transpose(1, 2)  # (Batch, Seq_Len, 64) for LSTM
 
-        lstm_out, _ = self.lstm(conv_out)    # (Batch, Seq_Len, hidden_dim)
-        last_step = lstm_out[:, -1, :]       # (Batch, hidden_dim)
+        # [DEPRECATED/REPLACED - P1: Dùng pack_padded_sequence khi có lengths]
+        # lstm_out, _ = self.lstm(conv_out)    # (Batch, Seq_Len, hidden_dim)
+        # last_step = lstm_out[:, -1, :]       # (Batch, hidden_dim)
+        if lengths is not None:
+            lengths_clamped = lengths.clamp(min=1, max=conv_out.size(1)).cpu()
+            packed = nn.utils.rnn.pack_padded_sequence(
+                conv_out, lengths_clamped, batch_first=True, enforce_sorted=False
+            )
+            _, (h_n, _) = self.lstm(packed)
+            last_step = h_n[-1]
+        else:
+            lstm_out, _ = self.lstm(conv_out)    # (Batch, Seq_Len, hidden_dim)
+            last_step = lstm_out[:, -1, :]       # (Batch, hidden_dim)
         out = self.head(last_step).squeeze(-1)
         return out
 
@@ -321,13 +354,21 @@ class TemporalTransformerModel(nn.Module):
 
     def __init__(
         self,
-        sequence_length: int = 15,
+        # [DEPRECATED/REPLACED - P1 & P2: Mở rộng W=50 mặc định & kiến trúc gọn ~26k params chuẩn compare.md]
+        # sequence_length: int = 15,
+        # num_features: int = 21,
+        # d_model: int = 64,
+        # nhead: int = 4,
+        # num_layers: int = 2,
+        # dim_feedforward: int = 128,
+        # dropout: float = 0.1,
+        sequence_length: int = 50,
         num_features: int = 21,
         d_model: int = 64,
-        nhead: int = 4,
-        num_layers: int = 2,
-        dim_feedforward: int = 128,
-        dropout: float = 0.1,
+        nhead: int = 8,
+        num_layers: int = 1,
+        dim_feedforward: int = 64,
+        dropout: float = 0.0,
         **kwargs
     ):
         super().__init__()
@@ -355,15 +396,28 @@ class TemporalTransformerModel(nn.Module):
             nn.Linear(32, 1),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, lengths: Optional[torch.Tensor] = None) -> torch.Tensor:
         # Expected input: (Batch, Seq_Len, Features)
         if x.dim() == 3 and x.size(1) == self.num_features and x.size(2) != self.num_features:
             x = x.transpose(1, 2)
 
         proj = self.input_projection(x) * math.sqrt(self.d_model)
         encoded = self.pos_encoder(proj)
-        trans_out = self.transformer_encoder(encoded)
-        last_step = trans_out[:, -1, :]
+        # [DEPRECATED/REPLACED - P1: Thêm src_key_padding_mask và đọc tại timestep hợp lệ cuối cùng (lengths - 1)]
+        # trans_out = self.transformer_encoder(encoded)
+        # last_step = trans_out[:, -1, :]
+        if lengths is not None:
+            seq_len = encoded.size(1)
+            positions = torch.arange(seq_len, device=encoded.device).unsqueeze(0)
+            # True = vị trí bị pad (bị bỏ qua trong Multi-Head Attention)
+            key_padding_mask = positions >= lengths.unsqueeze(1)
+            trans_out = self.transformer_encoder(encoded, src_key_padding_mask=key_padding_mask)
+            batch_idx = torch.arange(encoded.size(0), device=encoded.device)
+            valid_last_idx = lengths.clamp(min=1, max=seq_len) - 1
+            last_step = trans_out[batch_idx, valid_last_idx, :]
+        else:
+            trans_out = self.transformer_encoder(encoded)
+            last_step = trans_out[:, -1, :]
         out = self.head(last_step).squeeze(-1)
         return out
 
