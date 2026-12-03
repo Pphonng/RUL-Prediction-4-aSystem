@@ -12,3 +12,4 @@ lightgbm
 torch
 torchvision
 pyarrow
+streamlit
