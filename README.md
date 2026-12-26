@@ -21,13 +21,13 @@ Dashboard trực quan hóa bằng Streamlit tại [`demo/src/app.py`](demo/src/a
 
 Bảng đối sánh trên tập hợp nhất **`ALL`** (707 động cơ Test, `RUL_max = 125`):
 
-| Mô hình | Test RMSE | Test MAE | Test R² | NASA Score |
-| :--- | :---: | :---: | :---: | :---: |
-| **`BiLSTM_ens5`** (5-seed) | **12,46** | **8,96** | **0,9123** | **1992,08** |
-| `CNN-LSTM_ens5` (5-seed) | 12,69 | 9,16 | 0,9090 | 2165,69 |
-| `TemporalTransformer_ens5` (5-seed) | 13,26 | 8,99 | 0,9007 | 2390,27 |
-| `XGBoost` (5-Fold CV → Refit) | 14,71 | 10,72 | 0,8778 | 2895,84 |
-| `Ridge` (5-Fold CV → Refit) | 17,16 | 13,62 | 0,8337 | 4192,79 |
+| Mô hình                             | Test RMSE | Test MAE |  Test R²   | NASA Score  |
+| :---------------------------------- | :-------: | :------: | :--------: | :---------: |
+| **`BiLSTM_ens5`** (5-seed)          | **12,46** | **8,96** | **0,9123** | **1992,08** |
+| `CNN-LSTM_ens5` (5-seed)            |   12,69   |   9,16   |   0,9090   |   2165,69   |
+| `TemporalTransformer_ens5` (5-seed) |   13,26   |   8,99   |   0,9007   |   2390,27   |
+| `XGBoost` (5-Fold CV → Refit)       |   14,71   |  10,72   |   0,8778   |   2895,84   |
+| `Ridge` (5-Fold CV → Refit)         |   17,16   |  13,62   |   0,8337   |   4192,79   |
 
 > **Lưu ý:** Dữ liệu C-MAPSS là dữ liệu mô phỏng, nhãn RUL được cắt trần tại `125` chu kỳ và chỉ số chính thức được đánh giá tại chu kỳ quan sát cuối cùng (xem chi tiết hạn chế ở [Mục 10](#10-k%E1%BA%BFt-qu%E1%BA%A3-chi-ti%E1%BA%BFt-v%C3%A0-h%E1%BA%A1n-ch%E1%BA%BF)). Xem bảng xếp hạng đầy đủ 25 lượt chạy tại [`experiments/leaderboard.csv`](experiments/leaderboard.csv).
 
@@ -37,15 +37,15 @@ Bảng đối sánh trên tập hợp nhất **`ALL`** (707 động cơ Test, `R
 
 Bộ dữ liệu **NASA C-MAPSS** gồm 26 cột cho mỗi chu kỳ bay (`unit_number`, `time_cycles`, 3 thiết lập vận hành `op_setting_1..3` và 21 cảm biến `s_1..s_21`):
 
-| Tập con | Chế độ vận hành | Chế độ lỗi cơ học | Động cơ Train | Động cơ Test | Độ dài Test ngắn nhất ($T_{\min}$) |
-| :---: | :---: | :--- | :---: | :---: | :---: |
-| `FD001` | 1 (Mặt biển) | 1 (Suy thoái HPC) | 100 | 100 | 31 |
-| `FD002` | 6 chế độ bay | 1 (Suy thoái HPC) | 260 | 259 | 21 |
-| `FD003` | 1 (Mặt biển) | 2 (HPC, Fan) | 100 | 100 | 38 |
-| `FD004` | 6 chế độ bay | 2 (HPC, Fan) | 249 | 248 | 19 |
-| **`ALL`** | 6 chế độ bay | 2 (Hợp nhất 4 tập) | **709** | **707** | **19** |
+|  Tập con  | Chế độ vận hành | Chế độ lỗi cơ học  | Động cơ Train | Động cơ Test | Độ dài Test ngắn nhất ($T_{\min}$) |
+| :-------: | :-------------: | :----------------- | :-----------: | :----------: | :--------------------------------: |
+|  `FD001`  |  1 (Mặt biển)   | 1 (Suy thoái HPC)  |      100      |     100      |                 31                 |
+|  `FD002`  |  6 chế độ bay   | 1 (Suy thoái HPC)  |      260      |     259      |                 21                 |
+|  `FD003`  |  1 (Mặt biển)   | 2 (HPC, Fan)       |      100      |     100      |                 38                 |
+|  `FD004`  |  6 chế độ bay   | 2 (HPC, Fan)       |      249      |     248      |                 19                 |
+| **`ALL`** |  6 chế độ bay   | 2 (Hợp nhất 4 tập) |    **709**    |   **707**    |               **19**               |
 
-- **Nguồn tải & điều khoản dữ liệu:** `[cần điền: link tải chính thức từ NASA Prognostics Data Repository và ngày tải]`.
+- **Nguồn tải & điều khoản dữ liệu:** `https://data.nasa.gov/dataset/cmapss-jet-engine-simulated-data`.
 - Dữ liệu thô (`*.txt`) được loại trừ khỏi Git theo [`.gitignore`](.gitignore); người dùng cần tự tải về trước khi chạy.
 
 ---
@@ -102,6 +102,7 @@ pip install -r requirements.txt
 ## 7. Chuẩn bị dữ liệu
 
 Đặt 12 tệp văn bản gốc của NASA C-MAPSS vào thư mục `data/raw/` (được cấu hình bởi `RAW_DATA_DIR` trong [`src/config.py`](src/config.py)):
+
 - `train_FD001.txt` ... `train_FD004.txt`
 - `test_FD001.txt` ... `test_FD004.txt`
 - `RUL_FD001.txt` ... `RUL_FD004.txt`
@@ -119,6 +120,7 @@ Nếu thiếu tệp hoặc sai đường dẫn, lệnh sẽ báo `FileNotFoundEr
 ## 8. Cách sử dụng
 
 **1. Chạy các notebook EDA và phân tích theo thứ tự:**
+
 - [`notebooks/01_eda_fd001_foundation.ipynb`](notebooks/01_eda_fd001_foundation.ipynb) → [`02_eda_fd003_fan_fault.ipynb`](notebooks/02_eda_fd003_fan_fault.ipynb) → [`03_eda_multiregime_clustering.ipynb`](notebooks/03_eda_multiregime_clustering.ipynb) → [`04_pipeline_and_inference.ipynb`](notebooks/04_pipeline_and_inference.ipynb) → [`05_benchmark_and_insights.ipynb`](notebooks/05_benchmark_and_insights.ipynb).
 
 **2. Chuẩn bị đặc trưng và tensor đầu vào (tùy chọn, `src.train` sẽ tự tạo nếu chưa có):**
@@ -160,15 +162,15 @@ streamlit run demo/src/app.py
 
 ## 9. Cấu hình và siêu tham số
 
-| Thành phần | Giá trị chuẩn | Nơi cấu hình |
-| :--- | :--- | :--- |
-| Cắt trần nhãn (`MAX_RUL_CLIP`) | `125` chu kỳ | [`src/config.py`](src/config.py) |
-| Cửa sổ trượt chuẩn (`WINDOW_SIZES`) | `W = 50` (đệm phải + `lengths`) | [`src/config.py`](src/config.py) |
-| Cụm chế độ vận hành K-Means | `k = 6`, `random_state = 42` | [`src/config.py`](src/config.py) |
-| Ensemble seeds (`DEFAULT_ENSEMBLE_SEEDS`) | `17, 42, 1337, 2024, 31337` | [`src/config.py`](src/config.py) |
-| `BiLSTM` (trên `ALL`) | `hidden_dim=96`, `num_layers=2`, `dropout=0.2` | Checkpoint / CLI `src/train.py` |
-| `CNN-LSTM` (trên `ALL`) | `cnn_filters=(64,128)`, `lstm_hidden_dim=96`, `lstm_layers=2`, `dropout=0.25` | Checkpoint / CLI `src/train.py` |
-| `TemporalTransformer` (trên `ALL`) | `d_model=64`, `nhead=8`, `num_layers=2`, `dim_feedforward=128`, `dropout=0.1` | Checkpoint / CLI `src/train.py` |
+| Thành phần                                | Giá trị chuẩn                                                                 | Nơi cấu hình                     |
+| :---------------------------------------- | :---------------------------------------------------------------------------- | :------------------------------- |
+| Cắt trần nhãn (`MAX_RUL_CLIP`)            | `125` chu kỳ                                                                  | [`src/config.py`](src/config.py) |
+| Cửa sổ trượt chuẩn (`WINDOW_SIZES`)       | `W = 50` (đệm phải + `lengths`)                                               | [`src/config.py`](src/config.py) |
+| Cụm chế độ vận hành K-Means               | `k = 6`, `random_state = 42`                                                  | [`src/config.py`](src/config.py) |
+| Ensemble seeds (`DEFAULT_ENSEMBLE_SEEDS`) | `17, 42, 1337, 2024, 31337`                                                   | [`src/config.py`](src/config.py) |
+| `BiLSTM` (trên `ALL`)                     | `hidden_dim=96`, `num_layers=2`, `dropout=0.2`                                | Checkpoint / CLI `src/train.py`  |
+| `CNN-LSTM` (trên `ALL`)                   | `cnn_filters=(64,128)`, `lstm_hidden_dim=96`, `lstm_layers=2`, `dropout=0.25` | Checkpoint / CLI `src/train.py`  |
+| `TemporalTransformer` (trên `ALL`)        | `d_model=64`, `nhead=8`, `num_layers=2`, `dim_feedforward=128`, `dropout=0.1` | Checkpoint / CLI `src/train.py`  |
 
 Bảng siêu tham số đầy đủ của toàn bộ 25 mô hình được trình bày tại **Phụ lục siêu tham số** trong báo cáo thuộc thư mục [`reports/`](reports/).
 
@@ -178,15 +180,16 @@ Bảng siêu tham số đầy đủ của toàn bộ 25 mô hình được trìn
 
 Bảng kết quả tốt nhất trên từng tập Test và đối chiếu mô hình đa tập **`ALL_BiLSTM`** (từ [`experiments/leaderboard.csv`](experiments/leaderboard.csv) và [`demo/artifacts/test_predictions/`](demo/artifacts/test_predictions)):
 
-| Tập Test | Mô hình cục bộ tốt nhất (RMSE / NASA Score) | `ALL_BiLSTM_ens5` đánh giá trên từng tập (RMSE / NASA Score) |
-| :---: | :--- | :---: |
-| `FD001` | `TemporalTransformer_ens5` (**13,28** / 270,38) | **12,46** / 250,3 |
-| `FD002` | `TemporalTransformer_ens5` (**12,55** / 701,25) | 12,56 / 709,9 |
-| `FD003` | `TemporalTransformer_ens5` (**12,22** / 271,45) | 12,24 / 267,0 |
-| `FD004` | `BiLSTM_ens5` (13,05 / 978,36) | **12,45** / 764,9 |
-| `ALL` | — | **12,46** / 1992,08 |
+| Tập Test | Mô hình cục bộ tốt nhất (RMSE / NASA Score)     | `ALL_BiLSTM_ens5` đánh giá trên từng tập (RMSE / NASA Score) |
+| :------: | :---------------------------------------------- | :----------------------------------------------------------: |
+| `FD001`  | `TemporalTransformer_ens5` (**13,28** / 270,38) |                      **12,46** / 250,3                       |
+| `FD002`  | `TemporalTransformer_ens5` (**12,55** / 701,25) |                        12,56 / 709,9                         |
+| `FD003`  | `TemporalTransformer_ens5` (**12,22** / 271,45) |                        12,24 / 267,0                         |
+| `FD004`  | `BiLSTM_ens5` (13,05 / 978,36)                  |                      **12,45** / 764,9                       |
+|  `ALL`   | —                                               |                     **12,46** / 1992,08                      |
 
 **Hạn chế của nghiên cứu hiện tại:**
+
 - Dữ liệu C-MAPSS là **dữ liệu mô phỏng**; chưa kiểm chứng trên dữ liệu cảm biến vận hành thực tế.
 - Nhãn RUL được **cắt trần ở 125 chu kỳ**; chỉ số RMSE không so sánh trực tiếp được với các nghiên cứu dùng nhãn không cắt trần.
 - Đánh giá chính thức chỉ xét **chu kỳ quan sát cuối cùng** của mỗi động cơ Test.
@@ -201,7 +204,6 @@ Bảng kết quả tốt nhất trên từng tập Test và đối chiếu mô h
 - **Phiên bản môi trường đã kiểm thử:** Python `3.12.14`, PyTorch `2.6.0+cu124` (CUDA `12.4`), Scikit-learn `1.9.1`, XGBoost `3.4.1`, Pandas `3.0.5`, NumPy `2.5.2`, Streamlit `1.68.0`.
 - **Phần cứng:** NVIDIA GeForce RTX 4050 Laptop GPU.
 - **Lưu ý sai khác số học:** Kết quả có thể dao động nhỏ giữa thực thi trên CPU và GPU (chữ số thập phân thứ 2–3).
-
 
 ---
 
@@ -227,7 +229,6 @@ Nếu sử dụng bộ dữ liệu hoặc tham khảo tài liệu nghiên cứu 
   address   = {Denver, CO}
 }
 ```
-*(Lưu ý: `[cần điền: đối chiếu lại đầy đủ các trường BibTeX từ Google Scholar nếu trích dẫn cho ấn phẩm học thuật]`)*
 
 - Tài liệu chi tiết dự án: [`reports/Endterm/TrinhHungCuong_52300143_52300125.docx`](reports/Endterm/TrinhHungCuong_52300143_52300125.docx).
 
