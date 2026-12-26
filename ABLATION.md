@@ -33,9 +33,7 @@ Copy-Item -Recurse D:\RUL-Prediction-4-aSystem\experiments D:\backup_benchmark_e
 git clone -b ablation https://github.com/Pphonng/RUL-Prediction-4-aSystem.git D:\RUL-ablation
 cd D:\RUL-ablation
 
-# 3. Chép dữ liệu gốc C-MAPSS (12 file .txt) sang thư mục mới
-New-Item -ItemType Directory -Force data\raw | Out-Null
-Copy-Item D:\RUL-Prediction-4-aSystem\data\raw\*.txt data\raw\
+# 3. Dữ liệu gốc C-MAPSS (12 file .txt) ĐÃ CÓ SẴN trong repo ở data\raw\, không cần chép.
 
 # 4. Kích hoạt môi trường Python cũ (đường dẫn venv/conda đã dùng khi chạy benchmark), ví dụ:
 D:\RUL-Prediction-4-aSystem\.venv\Scripts\Activate.ps1

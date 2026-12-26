@@ -53,10 +53,14 @@ Thumbs.db
 # ==============================================================================
 # Data Folder Rules
 # Bỏ qua toàn bộ nội dung trong data/ trừ:
+# - data/raw/*.txt (12 file dữ liệu gốc NASA C-MAPSS + CHECKSUMS.txt)
 # - Damage Propagation Modeling.pdf
 # - readme.txt
 # ==============================================================================
 data/*
+!data/raw/
+data/raw/*
+!data/raw/*.txt
 !data/raw/Damage Propagation Modeling.pdf
 !data/raw/readme.txt
 

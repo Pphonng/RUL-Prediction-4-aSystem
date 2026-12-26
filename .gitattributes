@@ -1,0 +1,2 @@
+# Dữ liệu gốc NASA C-MAPSS: giữ nguyên từng byte, không đổi kiểu xuống dòng (khớp CHECKSUMS.txt)
+data/raw/*.txt -text

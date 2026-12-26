@@ -1,0 +1,21 @@
+# CHECKSUMS — dữ liệu thô NASA C-MAPSS
+# Nguồn chính: https://data.nasa.gov/dataset/cmapss-jet-engine-simulated-data
+# Zip: https://data.nasa.gov/docs/legacy/CMAPSSData.zip
+#
+# sha256_normalized = băm sau khi chuẩn hóa xuống dòng về LF.
+#   Dùng cột này để so sánh hai bản sao khác CRLF/LF.
+# sha256_raw        = băm byte thô, phụ thuộc kiểu xuống dòng.
+#
+file                        bytes  sha256_normalized                                                 sha256_raw
+train_FD001.txt           3535987  963b5e22825b34d8b21c69e1aeb4af3e647050eb672ee8834ba4b5d91d2de0f8  b26c80e34451ffeb0f80e878a37c078c733539dc43c40283ef3aedb389c113d4
+train_FD002.txt           9136239  dac6c4dbc4e7c1bdeb5747da3d313d05c395bb99801b44a002b26a2ba13d788f  bc1d293b8dc6173c1bfb0fff64fe797c2cde35dbb1a1a075dae8ca1177b49a52
+train_FD003.txt           4238582  2abbe9968cc5e8eb091980f51b20f62bb4127336d3482cb52071d53bf23329e2  b5101e65c0c4eb3cef9a054d61c0a6ff3f993ae704f5ae33dd8b7049dbd15b1d
+train_FD004.txt          10411954  27ef6160b6a1dcb2613a88de9c239f763b223f02cdc41dc5cdedc5dc189b6218  88455941b89231a86c74a61474498897a824f3b22bdd539c54fbef9155b76084
+test_FD001.txt            2241951  3cda7109ce17bafb5443f2ac926cfcf88154b941b8c4cf95eb55d1ddd6f52851  df6fbba80b3ad86b89c911faa389faecab99a719f2f8a52a065e01077ab5ee76
+test_FD002.txt            5768578  de7b5bf7e998a985c378488480528b7c02cff1406a46740def362dda8d9b4e02  056770d4074dc92e91883c8c0904b54aa40cd9462140a5b1f6f90115195cc894
+test_FD003.txt            2843247  299babd63c8d987cef079c4a425429f33b3a34797d803bbe2ad48c29dbd0d790  2a49dc09c390e0cbc3f9f5f09ac70d87d9f0bdfa142d0c90f3faafc493a9cdd4
+test_FD004.txt            6998973  1dc675fff0624bac10786927c6715b37d1297657137400d2b1a3138d777a3ba5  5386af2b7009a762582f756e7bbb644a6e3cef6f31d6524709dbbbf4ecdfbdce
+RUL_FD001.txt                 529  a19c8ec94931949d0485bdc35118206e9c81c4547b422efb9cf86f4ceddbceca  8110d1571bc63a3d071f1a16da4befafcb4274bce76f04167ee827cb60bf8d48
+RUL_FD002.txt                1369  c851dd96a6ea6998d3c4a8f834d3c8013aa90e93a6ed950dc826ad0655b2906b  04b70184613b4516d8dbb5dcf23b928ca58cf532b88b7aa8cbc175d4cfda13f6
+RUL_FD003.txt                 528  df1e0566306b174a2de41c67a3e7a51877889598b78643fc3e5685259091b7cb  9bbd9c3b1e2e8325c5dda1fef8671d10f38a0683371ada73dabaf924a9f953ad
+RUL_FD004.txt                1332  196b836b85a95ac7fdbbf29c5fdf1657382eafa445644d114ffaaf50dc2975e1  d0ab6fa54a3ff6f3a9a353d324d64a0281aa792b5534ca6551ceca64aa43a6cf
