@@ -30,7 +30,7 @@ Giả sử thư mục benchmark cũ trên máy train là `D:\RUL-Prediction-4-aS
 Copy-Item -Recurse D:\RUL-Prediction-4-aSystem\experiments D:\backup_benchmark_experiments
 
 # 2. Lấy code ablation vào THƯ MỤC MỚI, tách hẳn khỏi thư mục benchmark
-git clone -b ablation <ĐƯỜNG_DẪN_REPO> D:\RUL-ablation
+git clone -b ablation https://github.com/Pphonng/RUL-Prediction-4-aSystem.git D:\RUL-ablation
 cd D:\RUL-ablation
 
 # 3. Chép dữ liệu gốc C-MAPSS (12 file .txt) sang thư mục mới
