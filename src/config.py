@@ -15,6 +15,14 @@ SCALERS_DIR: Path = EXPERIMENTS_DIR / "scalers"
 LEADERBOARD_DIR: Path = EXPERIMENTS_DIR / "leaderboard"
 LEADERBOARD_PATH: Path = EXPERIMENTS_DIR / "leaderboard.csv"
 
+# [ABLATION] Thư mục riêng cho ablation study: không bao giờ đụng vào cache/checkpoint/leaderboard của benchmark.
+#   - Cache dữ liệu của từng biến thể:  data/ablation/<khóa cấu hình dữ liệu>/{processed,interim,scalers}/<TẬP>/
+#   - Checkpoint, biểu đồ, kết quả:     experiments/ablation/<tag>/<TẬP>/
+#   - Bảng tổng hợp mọi lượt ablation:  experiments/ablation/ablation_results.csv
+ABLATION_DATA_DIR: Path = DATA_DIR / "ablation"
+ABLATION_DIR: Path = EXPERIMENTS_DIR / "ablation"
+ABLATION_RESULTS_PATH: Path = ABLATION_DIR / "ablation_results.csv"
+
 # Dataset Subsets
 VALID_SUBSETS: Tuple[str, ...] = ("FD001", "FD002", "FD003", "FD004", "ALL")
 

@@ -269,9 +269,12 @@ def evaluate_and_report(
     output_dir: Optional[Union[str, Path]] = None,
     make_plots: bool = True,
     clip_target_max: Optional[float] = 125.0,
+    figures_dir: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """
     Consolidate metrics, print ANSI summary table, save JSON metrics, and optionally plot.
+
+    [ABLATION] figures_dir: thư mục lưu biểu đồ thay cho FIGURES_DIR/<dataset> (để không ghi đè benchmark).
     """
     y_true_arr = np.asarray(y_true, dtype=np.float64).ravel()
     y_pred_arr = np.asarray(y_pred, dtype=np.float64).ravel()
@@ -329,7 +332,8 @@ def evaluate_and_report(
 
         # Generate plot
         if make_plots:
-            fig_path = FIGURES_DIR / dataset / f"{model_slug}_eval_plot.png"
+            fig_root = Path(figures_dir) if figures_dir is not None else (FIGURES_DIR / dataset)
+            fig_path = fig_root / f"{model_slug}_eval_plot.png"
             plot_predictions(y_true_eval, y_pred_arr, model_name=model_name, dataset=dataset, save_path=fig_path)
             plt.close("all")
 

@@ -368,6 +368,10 @@ def preprocess_dataset(
     ema_only_single_regime: bool = True,
     regime_mode: str = "replace",
     scaler_type: str = "standard",
+    disable_regime: bool = False,
+    disable_ema: bool = False,
+    interim_root: Optional[Path] = None,
+    scalers_root: Optional[Path] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, UnifiedScaler, Optional[OperatingRegimeClusterer]]:
     """
     Workflow:
@@ -379,6 +383,11 @@ def preprocess_dataset(
       6. Chuẩn hóa chống rò rỉ (tránh Double Scaling sau K-Means z-score).
       7. Lưu dữ liệu đã chuẩn hóa dưới dạng ".parquet" và lưu bộ scaler dưới dạng ".joblib".
 
+    [ABLATION] Các tham số bổ sung (mặc định giữ nguyên hành vi benchmark):
+      - disable_regime: bỏ hẳn K-Means + Regime Z-Score (kể cả với FD002/FD004/ALL) -> dùng StandardScaler chung.
+      - disable_ema: bỏ bước làm mượt EMA (kể cả với FD001/FD003).
+      - interim_root / scalers_root: thư mục lưu interim/scaler thay cho thư mục mặc định (để không ghi đè benchmark).
+
     Returns:
         Tuple of (train_clean, test_clean, test_rul_df, scaler, clusterer).
     """
@@ -388,6 +397,9 @@ def preprocess_dataset(
     # tự động kích hoạt "regime clustering" cho multi-regime datasets nếu không được quy định
     if subset_upper in ("FD002", "FD004", "ALL"):
         use_regime_clustering = True
+    if disable_regime:
+        print("[Ablation] disable_regime=True -> BỎ K-Means + Regime Z-Score, chuẩn hóa chung bằng StandardScaler.")
+        use_regime_clustering = False
 
     # 1. Nạp raw data
     train_df, test_df, test_rul_df = load_cmapss_data(subset=subset_upper)
@@ -416,11 +428,14 @@ def preprocess_dataset(
     # train_df = smooth_sensor_signals(train_df, sensor_cols=cols, alpha=alpha)
     # test_df = smooth_sensor_signals(test_df, sensor_cols=cols, alpha=alpha)
     should_apply_ema = (not ema_only_single_regime) or (subset_upper in SINGLE_REGIME_SUBSETS)
+    if disable_ema:
+        print("[Ablation] disable_ema=True -> BỎ bước làm mượt EMA.")
+        should_apply_ema = False
     if should_apply_ema:
         print(f"[Preprocessing] Applying causal EMA smoothing (alpha={alpha})...")
         train_df = smooth_sensor_signals(train_df, sensor_cols=cols, alpha=alpha)
         test_df = smooth_sensor_signals(test_df, sensor_cols=cols, alpha=alpha)
-    else:
+    elif not disable_ema:
         print(f"[Preprocessing] Skipping EMA smoothing for multi-regime dataset '{subset_upper}' (prevents cross-regime smearing).")
 
     # 4. Thêm nhãn RUL (sau khi cảm biến đã được khử nhiễu chế độ bay và làm mượt)
@@ -450,13 +465,13 @@ def preprocess_dataset(
 
     # 6. Persist interim cleaned data if requested
     if save_interim:
-        interim_dir = INTERIM_DATA_DIR / subset_upper
+        interim_dir = (Path(interim_root) if interim_root is not None else INTERIM_DATA_DIR) / subset_upper
         interim_dir.mkdir(parents=True, exist_ok=True)
         train_df.to_parquet(interim_dir / "train_clean.parquet", index=False)
         test_df.to_parquet(interim_dir / "test_clean.parquet", index=False)
         test_rul_df.to_parquet(interim_dir / "test_rul.parquet", index=False)
 
-        scaler_dir = SCALERS_DIR / subset_upper
+        scaler_dir = (Path(scalers_root) if scalers_root is not None else SCALERS_DIR) / subset_upper
         scaler_dir.mkdir(parents=True, exist_ok=True)
         scaler.save(scaler_dir / f"unified_scaler_{subset_upper}.joblib")
         if clusterer is not None:

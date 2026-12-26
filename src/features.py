@@ -298,9 +298,17 @@ def prepare_and_cache_dataset(
     use_regime_clustering: bool = False,
     val_ratio: float = 0.2,
     regime_mode: str = "auto",
+    disable_regime: bool = False,
+    disable_ema: bool = False,
+    processed_root: Optional[Path] = None,
+    interim_root: Optional[Path] = None,
+    scalers_root: Optional[Path] = None,
 ) -> Dict[str, Union[np.ndarray, pd.DataFrame]]:
     """
     Full pipeline execution: Clean -> Split -> Extract Tabular & 3D Tensors (with Lengths) -> Cache.
+
+    [ABLATION] disable_regime / disable_ema tắt từng thành phần; processed_root / interim_root / scalers_root
+    chuyển toàn bộ cache sang thư mục riêng. Không truyền gì thì chạy y hệt benchmark.
     """
     subset_upper = subset.upper()
     if subset_upper == "UNIFIED":
@@ -339,6 +347,10 @@ def prepare_and_cache_dataset(
             use_regime_clustering = True
         seq_len = sequence_length or WINDOW_SIZES.get(subset_upper, 50)
 
+    # [ABLATION] Tắt hẳn K-Means + Regime Z-Score (ghi đè cả phần ép bật ở trên)
+    if disable_regime:
+        use_regime_clustering = False
+
     # P3: Tự động chọn regime_mode='both' cho FD004 và ALL để mô hình bảng tận dụng cả tín hiệu gốc lẫn _rz
     resolved_regime_mode = regime_mode
     if resolved_regime_mode == "auto":
@@ -351,6 +363,8 @@ def prepare_and_cache_dataset(
 
     print(f"\n==================================================================")
     print(f" Preparing Artifacts: Subset={subset_upper}, W={seq_len}, RegimeClustering={use_regime_clustering}, RegimeMode={resolved_regime_mode}")
+    if disable_regime or disable_ema or processed_root is not None:
+        print(f" [Ablation] disable_regime={disable_regime}, disable_ema={disable_ema}, processed_root={processed_root}")
     print(f"==================================================================")
 
     # 1. Preprocess & Normalize (bao gồm lọc cảm biến hằng số var < 1e-6 trên Train)
@@ -359,6 +373,10 @@ def prepare_and_cache_dataset(
         use_regime_clustering=use_regime_clustering,
         sensor_cols=sensor_cols,
         regime_mode=resolved_regime_mode,
+        disable_regime=disable_regime,
+        disable_ema=disable_ema,
+        interim_root=interim_root,
+        scalers_root=scalers_root,
     )
     active_cols = scaler.sensor_cols or sensor_cols
     # Nếu ở chế độ 'both', tensor 3D dùng các cột chuẩn hóa cụm (_rz) để giữ biên độ đồng nhất cho mạng sâu
@@ -408,7 +426,7 @@ def prepare_and_cache_dataset(
     test_tab_last["RUL_piecewise"] = test_tab_last["RUL"].clip(upper=MAX_RUL_CLIP)
 
     # 5. Persist to data/processed/<SUBSET>/
-    out_dir = PROCESSED_DATA_DIR / subset_upper
+    out_dir = (Path(processed_root) if processed_root is not None else PROCESSED_DATA_DIR) / subset_upper
     out_dir.mkdir(parents=True, exist_ok=True)
 
     np.save(out_dir / "X_train.npy", X_train)
@@ -428,7 +446,8 @@ def prepare_and_cache_dataset(
     print(f"[Storage] Successfully cached processed arrays in: {out_dir}")
 
     # Đồng bộ sang UNIFIED nếu là ALL để đảm bảo tính tương thích chéo
-    if is_universal:
+    # [ABLATION] Không nhân bản sang UNIFIED khi chạy ablation (tốn đĩa, không ai đọc).
+    if is_universal and processed_root is None:
         unified_dir = PROCESSED_DATA_DIR / "UNIFIED"
         unified_dir.mkdir(parents=True, exist_ok=True)
         for fname in [

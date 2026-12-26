@@ -20,6 +20,9 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from src.config import (
+    ABLATION_DATA_DIR,
+    ABLATION_DIR,
+    ABLATION_RESULTS_PATH,
     DEFAULT_ENSEMBLE_SEEDS,
     DEFAULT_SAFETY_MARGIN,
     EXPERIMENTS_DIR,
@@ -29,7 +32,7 @@ from src.config import (
     PROCESSED_DATA_DIR,
     WINDOW_SIZES,
 )
-from src.evaluate import evaluate_and_report, log_to_leaderboard
+from src.evaluate import compute_nasa_score, compute_regression_metrics, evaluate_and_report, log_to_leaderboard
 from src.features import prepare_and_cache_dataset
 from src.models import (
     AsymmetricSmoothL1Loss,
@@ -86,12 +89,18 @@ def ensure_processed_data_exists(
     dataset: str,
     sequence_length: Optional[int] = None,
     use_regime_clustering: bool = False,
+    processed_root: Optional[Path] = None,
+    prepare_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Path:
-    """Check if processed arrays exist (and match expected W + lengths) for the dataset, otherwise compute them."""
+    """Check if processed arrays exist (and match expected W + lengths) for the dataset, otherwise compute them.
+
+    [ABLATION] processed_root: thư mục cache riêng của biến thể ablation; prepare_kwargs: tham số bổ sung
+    (disable_regime, disable_ema, interim_root, scalers_root...) chuyển cho prepare_and_cache_dataset.
+    """
     dataset_upper = dataset.upper()
     if dataset_upper == "UNIFIED":
         dataset_upper = "ALL"
-    processed_dir = PROCESSED_DATA_DIR / dataset_upper
+    processed_dir = (Path(processed_root) if processed_root is not None else PROCESSED_DATA_DIR) / dataset_upper
 
     required_files = [
         processed_dir / "X_train.npy",
@@ -126,9 +135,60 @@ def ensure_processed_data_exists(
             subset=dataset_upper,
             sequence_length=expected_w,
             use_regime_clustering=use_regime_clustering,
+            processed_root=processed_root,
+            **(prepare_kwargs or {}),
         )
 
     return processed_dir
+
+
+# =============================================================================
+# [ABLATION] Tiện ích cho ablation study
+# =============================================================================
+def ablation_data_key(dataset: str, sequence_length: Optional[int], disable_regime: bool, disable_ema: bool) -> str:
+    """Khóa cấu hình DỮ LIỆU của một biến thể ablation (các lượt cùng khóa dùng chung một cache).
+
+    Ví dụ: 'FD001__W50__regimeDefault__emaDefault' (dữ liệu giống benchmark, dùng cho -Target Z),
+           'FD002__W50__noRegime__emaDefault', 'ALL__W15__regimeDefault__emaDefault'.
+    """
+    ds = dataset.upper()
+    w = sequence_length or WINDOW_SIZES.get(ds, 50)
+    return f"{ds}__W{w}__{'noRegime' if disable_regime else 'regimeDefault'}__{'noEMA' if disable_ema else 'emaDefault'}"
+
+
+def _metrics_row(y_true: np.ndarray, y_pred: np.ndarray) -> Dict[str, float]:
+    """Toàn bộ thước đo của một bộ dự đoán (cùng công thức với evaluate_and_report, nhãn Test kẹp 125)."""
+    y_true_eval = np.clip(np.asarray(y_true, dtype=np.float64).ravel(), 0.0, 125.0)
+    reg = compute_regression_metrics(y_true_eval, y_pred)
+    nasa, det = compute_nasa_score(y_true_eval, y_pred)
+    return {
+        "rmse": reg["rmse"],
+        "mae": reg["mae"],
+        "r2": reg["r2"],
+        "mape": reg["mape"],
+        "nasa_score": nasa,
+        "early_pct": det["early_ratio_pct"],
+        "late_pct": det["late_ratio_pct"],
+        "max_late_error": det["max_late_error"],
+    }
+
+
+def _write_ablation_results(
+    tag: str,
+    dataset: str,
+    model_name: str,
+    rows: List[Dict[str, Any]],
+    results_path: Path = ABLATION_RESULTS_PATH,
+) -> None:
+    """Ghi các dòng (từng seed + ensemble) vào ablation_results.csv; chạy lại cùng (tag, tập, mô hình) thì thay dòng cũ."""
+    results_path.parent.mkdir(parents=True, exist_ok=True)
+    new_df = pd.DataFrame(rows)
+    if results_path.exists():
+        old_df = pd.read_csv(results_path)
+        keep = ~((old_df["tag"] == tag) & (old_df["dataset"] == dataset) & (old_df["model"] == model_name))
+        new_df = pd.concat([old_df[keep], new_df], ignore_index=True)
+    new_df.to_csv(results_path, index=False)
+    print(f"[Ablation] Đã ghi {len(rows)} dòng kết quả vào: {results_path.resolve()}")
 
 
 def _build_pseudo_test_rows(df: pd.DataFrame, seed: int = 17) -> pd.DataFrame:
@@ -529,24 +589,62 @@ def train_deep_pipeline(
     warmup_steps: int = 200,
     weight_decay: float = 1e-4,
     cv_refit: bool = False,
+    ablation_tag: Optional[str] = None,
+    disable_regime: bool = False,
+    disable_ema: bool = False,
+    run_config: Optional[Dict[str, Any]] = None,
     **model_kwargs,
 ) -> Dict[str, Any]:
-    """Train and evaluate PyTorch deep learning sequence model (P1-P3 enhanced)."""
+    """Train and evaluate PyTorch deep learning sequence model (P1-P3 enhanced).
+
+    [ABLATION] Khi ablation_tag khác None:
+      - cache dữ liệu  -> data/ablation/<khóa cấu hình dữ liệu>/...
+      - checkpoint, biểu đồ, kết quả -> experiments/ablation/<tag>/<TẬP>/
+      - KHÔNG ghi leaderboard.csv; thay vào đó ghi experiments/ablation/ablation_results.csv (từng seed + ensemble).
+    Khi ablation_tag = None, hàm chạy y hệt bản đã tạo benchmark.
+    """
     seed_list = seeds if (seeds and len(seeds) > 0) else [seed]
     set_seed(seed_list[0])
 
     dataset_upper = dataset.upper()
     print(f"\n=======================================================")
     print(f"  Training Deep Sequence Model: {model_name.upper()} [{dataset_upper}]")
+    if ablation_tag:
+        print(f"  [ABLATION] tag={ablation_tag} | disable_regime={disable_regime} | disable_ema={disable_ema} | "
+              f"W={sequence_length or WINDOW_SIZES.get(dataset_upper, 50)} | normalize_target={normalize_target}")
     print(f"=======================================================")
 
     device = torch.device(device_arg if device_arg else ("cuda" if torch.cuda.is_available() else "cpu"))
     print(f"Hardware Device: {device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'})")
 
+    figures_dir = FIGURES_DIR / dataset_upper
+    interim_root: Optional[Path] = None
+    if ablation_tag:
+        data_key = ablation_data_key(dataset_upper, sequence_length, disable_regime, disable_ema)
+        data_root = ABLATION_DATA_DIR / data_key
+        processed_root: Optional[Path] = data_root / "processed"
+        interim_root = data_root / "interim"
+        prepare_kwargs: Optional[Dict[str, Any]] = {
+            "disable_regime": disable_regime,
+            "disable_ema": disable_ema,
+            "interim_root": interim_root,
+            "scalers_root": data_root / "scalers",
+        }
+        save_dir = ABLATION_DIR / ablation_tag
+        figures_dir = save_dir / dataset_upper / "figures"
+        print(f"[Ablation] Cache dữ liệu: {data_root}")
+        print(f"[Ablation] Kết quả/checkpoint: {save_dir / dataset_upper}")
+    else:
+        data_key = None
+        processed_root = None
+        prepare_kwargs = None
+
     processed_dir = ensure_processed_data_exists(
         dataset_upper,
         sequence_length=sequence_length,
         use_regime_clustering=use_regime_clustering,
+        processed_root=processed_root,
+        prepare_kwargs=prepare_kwargs,
     )
 
     print("Loading 3D window tensors & lengths from cache...")
@@ -591,7 +689,8 @@ def train_deep_pipeline(
     if cv_refit:
         from src.config import INTERIM_DATA_DIR
         from src.features import create_sliding_windows_3d
-        interim_path = INTERIM_DATA_DIR / ("ALL" if dataset_upper == "UNIFIED" else dataset_upper) / "train_clean.parquet"
+        interim_base = interim_root if interim_root is not None else INTERIM_DATA_DIR
+        interim_path = interim_base / ("ALL" if dataset_upper == "UNIFIED" else dataset_upper) / "train_clean.parquet"
         if interim_path.exists():
             clean_df = pd.read_parquet(interim_path)
             rz_cols = [c for c in clean_df.columns if c.endswith("_rz")]
@@ -673,10 +772,12 @@ def train_deep_pipeline(
     last_train_losses: List[float] = []
     last_val_losses: List[float] = []
     last_best_ep = 0
+    seed_records: List[Dict[str, Any]] = []  # [ABLATION] thước đo từng seed
 
     start_time = time.time()
     for s_id in seed_list:
         print(f"\n--- Running Training for Seed {s_id} ---")
+        seed_start = time.time()
         trained_model, tr_losses, va_losses, best_ep, best_vl, y_mean, y_std = _train_deep_single_run(
             X_fit_np, y_fit_np, len_fit_np, X_es_np, y_es_np, len_es_np,
             model_name=model_name, seq_len=seq_len, num_features=num_features,
@@ -712,6 +813,19 @@ def train_deep_pipeline(
                 preds_list.append(p_raw.cpu().numpy())
         seed_test_preds.append(np.concatenate(preds_list).ravel())
 
+        # [ABLATION] Chấm riêng seed này (cùng cách xử lý với ensemble: trừ safety margin rồi kẹp [0, 125])
+        seed_pred_safe = np.clip(seed_test_preds[-1] - safety_bias, 0.0, 125.0)
+        seed_metrics = _metrics_row(y_test_np, seed_pred_safe)
+        seed_records.append({
+            "seed": s_id,
+            "best_epoch": int(best_ep),
+            "best_val_loss": float(best_vl),
+            "epochs_ran": len(tr_losses),
+            "train_time_sec": round(time.time() - seed_start, 2),
+            **seed_metrics,
+        })
+        print(f"[Seed {s_id}] Test RMSE (1 seed) = {seed_metrics['rmse']:.4f} | best_epoch = {best_ep}")
+
         last_model = trained_model
         last_train_losses = tr_losses
         last_val_losses = va_losses if va_losses else tr_losses
@@ -726,7 +840,7 @@ def train_deep_pipeline(
         best_epoch=last_best_ep,
         model_name=model_name,
         dataset=dataset_upper,
-        save_dir=FIGURES_DIR / dataset_upper,
+        save_dir=figures_dir,
     )
 
     # P3: Ensemble trung bình dự đoán qua tất cả các seed
@@ -741,9 +855,73 @@ def train_deep_pipeline(
         dataset=dataset_upper,
         output_dir=model_save_dir,
         make_plots=True,
+        figures_dir=figures_dir,
     )
+    report["seed_metrics"] = seed_records
 
-    log_to_leaderboard(LEADERBOARD_PATH, model_name=eval_name, metrics=report, dataset=dataset_upper)
+    if len(seed_records) > 1:
+        seed_rmses = [r["rmse"] for r in seed_records]
+        print(f"[Seeds] RMSE từng seed: {seed_rmses} | trung bình = {np.mean(seed_rmses):.4f} ± {np.std(seed_rmses, ddof=1):.4f} (σ)")
+
+    if ablation_tag:
+        # [ABLATION] Không ghi leaderboard.csv. Ghi kết quả + cấu hình + dự đoán vào thư mục ablation.
+        cfg = dict(run_config or {})
+        common = {
+            "tag": ablation_tag,
+            "dataset": dataset_upper,
+            "model": model_name,
+            "data_key": data_key,
+            "W": int(seq_len),
+            "num_features": int(num_features),
+            "disable_regime": bool(disable_regime),
+            "disable_ema": bool(disable_ema),
+            "normalize_target": bool(normalize_target),
+            "lr": lr,
+            "batch_size": batch_size,
+            "warmup_steps": warmup_steps,
+            "weight_decay": weight_decay,
+            "epochs": epochs,
+            "patience": patience,
+            "loss_type": loss_type,
+            "safety_margin": safety_bias,
+            "model_kwargs": json.dumps(model_kwargs, default=str),
+            "n_params": int(count_parameters(last_model)) if last_model is not None else None,
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        ens_metrics = _metrics_row(y_test_np, safe_test_preds)
+        rows = [{**common, **r, "seed": str(r["seed"]), "kind": "seed"} for r in seed_records]
+        rows.append({
+            **common,
+            **ens_metrics,
+            "seed": f"ens{len(seed_list)}",
+            "kind": "ensemble",
+            "best_epoch": json.dumps([r["best_epoch"] for r in seed_records]),
+            "train_time_sec": round(total_train_time, 2),
+        })
+        _write_ablation_results(ablation_tag, dataset_upper, model_name, rows)
+
+        pred_df = pd.DataFrame({"unit_index": np.arange(len(y_test_np)), "y_true_clip125": np.clip(y_test_np, 0, 125)})
+        for r, p in zip(seed_records, seed_test_preds):
+            pred_df[f"pred_seed{r['seed']}"] = np.clip(p - safety_bias, 0.0, 125.0)
+        pred_df["pred_ensemble"] = safe_test_preds
+        model_save_dir.mkdir(parents=True, exist_ok=True)
+        pred_df.to_csv(model_save_dir / "test_predictions.csv", index=False)
+
+        summary = {
+            **common,
+            "seeds": seed_list,
+            "ensemble": ens_metrics,
+            "seed_metrics": seed_records,
+            "total_train_time_sec": round(total_train_time, 2),
+            "device": str(device),
+            "run_config": cfg,
+        }
+        # run_summary.json được ghi SAU CÙNG: có file này nghĩa là lượt chạy đã hoàn tất (script dùng để bỏ qua lượt đã xong)
+        with open(model_save_dir / "run_summary.json", "w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2, ensure_ascii=False, default=str)
+        print(f"[Ablation] Hoàn tất. RMSE ensemble = {ens_metrics['rmse']:.4f} -> {model_save_dir / 'run_summary.json'}")
+    else:
+        log_to_leaderboard(LEADERBOARD_PATH, model_name=eval_name, metrics=report, dataset=dataset_upper)
     report["model"] = last_model
     return report
 
@@ -769,6 +947,10 @@ MODEL_PARAMETERS_DOCS: Dict[str, Dict[str, Any]] = {
             ("--use_regime_clustering", "flag", "False", "Kích hoạt phân cụm K-Means (k=6) để khử nhiễu chế độ bay trước khi nạp vào mô hình (FD002/004)."),
             ("--seed", "int", 42, "Hạt giống ngẫu nhiên đảm bảo 100% tính tái lập kết quả thực nghiệm."),
             ("--view_args", "str/flag", "None", "Xem chú thích chi tiết các tham số của model (mặc định xem tất cả, hoặc truyền tên model cụ thể)."),
+            ("--ablation_tag", "str", "None", "[Ablation] Tên thí nghiệm. Bắt buộc khi dùng cờ ablation; ghi kết quả vào experiments/ablation/<tag>/, không ghi leaderboard."),
+            ("--no_regime_clustering", "flag", "False", "[Ablation] Bỏ K-Means + Regime Z-Score (kể cả FD002/FD004/ALL), dùng StandardScaler chung."),
+            ("--no_ema", "flag", "False", "[Ablation] Bỏ bước làm mượt EMA (kể cả FD001/FD003)."),
+            ("--no_normalize_target", "flag", "False", "[Ablation] Tắt Target Z-Score (học trực tiếp trên RUL gốc 0..125)."),
         ],
     },
     "xgboost": {
@@ -1056,7 +1238,15 @@ def main() -> None:
     parser.add_argument("--warmup_steps", type=int, default=200, help="Số bước Linear Warmup cho AdamW (P2)")
     parser.add_argument("--weight_decay", type=float, default=1e-4, help="Hệ số Weight Decay cho AdamW (P2)")
     parser.add_argument("--no_normalize_target", action="store_true", help="Tắt chuẩn hóa z-score cho nhãn RUL khi train DL")
-    parser.add_argument("--cv_refit", action="store_true", help="Bật 5-Fold Pseudo-Test CV -> Refit 100% Train (P3)")
+    parser.add_argument("--cv_refit", action="store_true", help="Bật 5-Fold Pseudo-Test CV -> Refit 100%% Train (P3)")
+    # [ABLATION] Các cờ ablation study (mặc định tắt -> không truyền thì chạy y hệt benchmark)
+    parser.add_argument("--no_regime_clustering", action="store_true",
+                        help="[Ablation] Bỏ K-Means + Regime Z-Score (kể cả FD002/FD004/ALL), chuẩn hóa chung StandardScaler")
+    parser.add_argument("--no_ema", action="store_true",
+                        help="[Ablation] Bỏ bước làm mượt EMA (kể cả FD001/FD003)")
+    parser.add_argument("--ablation_tag", type=str, default=None,
+                        help="[Ablation] Tên thí nghiệm (vd: no_ema). Bắt buộc khi dùng cờ ablation; "
+                             "kết quả ghi vào experiments/ablation/<tag>/, KHÔNG ghi leaderboard.csv")
     parser.add_argument(
         "--view_args",
         nargs="?",
@@ -1118,6 +1308,39 @@ def main() -> None:
     elif model_clean.endswith("model") and model_clean != "model":
         model_clean = model_clean[:-5]
 
+    # [ABLATION] Chốt chặn an toàn: mọi lượt "bỏ bớt" phải có --ablation_tag để không ghi đè
+    # checkpoint/cache/leaderboard của benchmark.
+    ablation_flags = {
+        "--no_regime_clustering": args.no_regime_clustering,
+        "--no_ema": args.no_ema,
+        "--no_normalize_target": args.no_normalize_target,
+        "--sequence_length": args.sequence_length is not None,
+    }
+    used_flags = [k for k, v in ablation_flags.items() if v]
+
+    def _ablation_error(msg: str) -> None:
+        print("\n" + "=" * 80)
+        print(f" [LỖI ABLATION] {msg}")
+        print("=" * 80 + "\n")
+        sys.exit(2)
+
+    if used_flags and not args.ablation_tag:
+        _ablation_error(
+            f"Đang dùng {', '.join(used_flags)} nhưng thiếu --ablation_tag.\n"
+            "  Nếu chạy tiếp, kết quả sẽ GHI ĐÈ checkpoint/cache/leaderboard của benchmark.\n"
+            "  Hãy thêm --ablation_tag <tên>, ví dụ: --ablation_tag no_ema"
+        )
+    if args.ablation_tag:
+        import re
+        if not re.fullmatch(r"[A-Za-z0-9_\-]+", args.ablation_tag):
+            _ablation_error(f"--ablation_tag '{args.ablation_tag}' chỉ được chứa chữ, số, '_' hoặc '-'.")
+        if model_clean in tabular_models:
+            _ablation_error("Ablation study chỉ hỗ trợ mô hình học sâu (BiLSTM, TemporalTransformer, CNN-LSTM...).")
+        if args.cv_refit:
+            _ablation_error("Không dùng --cv_refit cho ablation (benchmark học sâu không dùng cv_refit).")
+    if args.no_regime_clustering and args.use_regime_clustering:
+        _ablation_error("Không thể dùng đồng thời --no_regime_clustering và --use_regime_clustering.")
+
     parsed_seeds: Optional[List[int]] = None
     if args.seeds:
         parsed_seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
@@ -1153,6 +1376,10 @@ def main() -> None:
             warmup_steps=args.warmup_steps,
             weight_decay=args.weight_decay,
             cv_refit=args.cv_refit,
+            ablation_tag=args.ablation_tag,
+            disable_regime=args.no_regime_clustering,
+            disable_ema=args.no_ema,
+            run_config={"argv": sys.argv[1:], **vars(args)},
             **model_kwargs,
         )
     else:
