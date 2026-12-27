@@ -1,0 +1,26 @@
+{
+  "model_name": "BiLSTM_ens5",
+  "dataset": "FD004",
+  "timestamp": "2026-12-26 23:56:55",
+  "n_samples": 248,
+  "clip_target_max": 125.0,
+  "metrics": {
+    "rmse": 13.0965,
+    "mae": 8.8366,
+    "r2": 0.9072,
+    "mape": 17.7374
+  },
+  "nasa_score": 971.81,
+  "nasa_details": {
+    "early_penalty_sum": 242.73,
+    "late_penalty_sum": 729.09,
+    "early_count": 117,
+    "late_count": 131,
+    "early_ratio_pct": 47.18,
+    "late_ratio_pct": 52.82,
+    "max_early_error": 61.99,
+    "max_late_error": 48.29,
+    "mean_error": 1.72,
+    "std_error": 12.98
+  }
+}

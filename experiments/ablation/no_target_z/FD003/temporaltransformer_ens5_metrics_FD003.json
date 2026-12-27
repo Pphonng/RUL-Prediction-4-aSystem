@@ -1,0 +1,26 @@
+{
+  "model_name": "TemporalTransformer_ens5",
+  "dataset": "FD003",
+  "timestamp": "2026-12-26 22:23:26",
+  "n_samples": 100,
+  "clip_target_max": 125.0,
+  "metrics": {
+    "rmse": 11.3163,
+    "mae": 7.9698,
+    "r2": 0.9165,
+    "mape": 13.111
+  },
+  "nasa_score": 239.79,
+  "nasa_details": {
+    "early_penalty_sum": 34.35,
+    "late_penalty_sum": 205.45,
+    "early_count": 50,
+    "late_count": 50,
+    "early_ratio_pct": 50.0,
+    "late_ratio_pct": 50.0,
+    "max_early_error": 22.36,
+    "max_late_error": 37.45,
+    "mean_error": 2.44,
+    "std_error": 11.05
+  }
+}

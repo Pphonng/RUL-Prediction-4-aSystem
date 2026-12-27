@@ -1,0 +1,6 @@
+Thành phần bị tắt,FD001 (Tr),FD002 (Tr),FD003 (Tr),FD004 (Bi),ALL (Bi)
+− Regime (K-Means + Regime Z),—,"+0,82 (chưa đủ bằng chứng)",—,"+2,40 (có tác dụng rõ)","+0,77 (có tác dụng rõ)"
+− EMA,"+0,54 (chưa đủ bằng chứng)",—,"+1,24 (có tác dụng rõ)",—,—
+− W (50 → 15),"+1,46 (có tác dụng rõ)","+4,11 (có tác dụng rõ)","+2,65 (có tác dụng rõ)","+4,79 (có tác dụng rõ)","+4,23 (có tác dụng rõ)"
+− Target Z-Score,"-0,15 (chưa đủ bằng chứng)","-0,25 (chưa đủ bằng chứng)","-0,91 (bỏ đi lại tốt hơn)","+0,05 (chưa đủ bằng chứng)","+0,06 (chưa đủ bằng chứng)"
+− Ensemble (1 seed),"+0,57 (chưa đủ bằng chứng)","+0,74 (chưa đủ bằng chứng)","+0,65 (có tác dụng rõ)","+0,44 (có tác dụng rõ)","+0,34 (chưa đủ bằng chứng)"
